@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate for blood-delta v4.
+"""Gate for blood-delta v6.
 
 Default: synthetic snapshot-stream pair with known changes
 (composite key, NULL/empty/'NULL'/default/binary/bool/number
@@ -62,9 +62,11 @@ DEFAULT = ("default", None)
 
 def schema_line(db, table, spec, version=4):
     """spec (cols, pk, fks[, indexes[, extras]]); an fk group
-    is a list of (child, parent_table, parent_col) or a dict
-    {meta: "name_hex|del|upd|match", pairs: [...]}; extras
-    is the v4 extras field (default engine=innodb)."""
+    is a list of (child, parent_table, parent_col) -- parent
+    may be a (parent_db, parent_table) tuple for a cross-db
+    FK -- or a dict {meta: "name_hex|del|upd|match",
+    pairs: [...]}; extras is the v4 extras field (default
+    engine=innodb)."""
     cols, pk, fks = spec[:3]
     indexes = spec[3] if len(spec) > 3 else []
     extras = spec[4] if len(spec) > 4 else "engine=innodb"
@@ -79,8 +81,12 @@ def schema_line(db, table, spec, version=4):
                 meta, group = group.get("meta"), group["pairs"]
             pairs = []
             for child_col, parent_table, parent_col in group:
+                if isinstance(parent_table, tuple):
+                    parent_db, parent_table = parent_table
+                else:
+                    parent_db = db
                 pairs.append(
-                    f"{child_col.hex()}>{db.hex()}."
+                    f"{child_col.hex()}>{parent_db.hex()}."
                     f"{parent_table.hex()}.{parent_col.hex()}")
             g = ",".join(pairs)
             if meta:
@@ -141,6 +147,38 @@ def emit(snapshot, schema, db=DB, extra_lines=(), overrides=None,
         1 for ln in extra_lines if not ln.startswith("!"))
     return seal(body, records, rows, db=db, overrides=overrides,
                 version=version)
+
+
+def emit_multi(entries):
+    """entries [(db, table, spec, rows)] -> sealed stream
+    spanning several databases (v6 db-map cases)."""
+    body = ["!blood-delta-stream\t4\tblood-mask\t9"]
+    for db, table, spec, _rows in entries:
+        body.append(schema_line(db, table, spec))
+    records = 0
+    row_counts = []
+    for db, table, _spec, rows in entries:
+        row_counts.append((db, table, len(rows)))
+        for r, row in enumerate(rows):
+            for col, (kind, raw) in row.items():
+                val = "-" if raw is None else raw.hex()
+                body.append("\t".join([
+                    db.hex(), table.hex(), col.hex(), str(r),
+                    kind, val]))
+                records += 1
+    digest = hashlib.sha256(
+        "".join(ln + "\n" for ln in body).encode()).hexdigest()
+    rows_s = ",".join(f"{db.hex()}.{t.hex()}:{n}"
+                      for db, t, n in row_counts) or "-"
+    receipt = "\t".join([
+        "!receipt", "4", "parser=blood-mask/9",
+        f"input_sha256={'0' * 64}",
+        f"stream_sha256={digest}",
+        f"records={records}",
+        f"tables={len(entries)}",
+        f"rows={rows_s}",
+    ])
+    return body + [receipt]
 
 
 def reseal(lines, db=DB, overrides=None):
@@ -321,7 +359,8 @@ SECRETS = ["secret-alice", "deleted-secret", "renamed-secret",
            "added-secret", "old-legacy", "new-extra", "gone-",
            "login-secret", "sku-", "secret-default",
            "secret-enum", "secret-set", "secret-check",
-           "secret-comment", "secret-generated"]
+           "secret-comment", "secret-generated",
+           "secret-compfk", "secret-overlong"]
 
 
 def run_delta(args, cwd):
@@ -348,7 +387,10 @@ NULL_FOLD_TYPES = TEXT_TYPES | {
     "longblob", "json"}
 UNMODELED = ["check_constraints", "generated_columns",
              "column_comments", "on_update", "table_options",
-             "table_comment", "partitioning"]
+             "table_comment", "partitioning",
+             "unsupported_charset"]
+IGNORED = ["auto_increment_counter",
+           "table_default_collation_without_text_columns"]
 
 
 def desc_base(desc):
@@ -437,6 +479,8 @@ def load_stream(path):
     rows {(db,table): {row_no: {col: canonical}}}"""
     schema, tables, parser, version = {}, {}, "", 0
     receipt_rows = {}
+    skipped_items = []
+    bad_value_tables = set()
     with open(path) as f:
         for line in f:
             line = line.rstrip("\n").rstrip("\r")
@@ -497,6 +541,10 @@ def load_stream(path):
                     "fks": fks, "indexes": indexes,
                     "unmodeled": unmodeled, "unknown": unknown,
                     "engine": engine}
+            elif flds[0] == "!skip":
+                skipped_items.append((
+                    bytes.fromhex(flds[1]).decode(),
+                    bytes.fromhex(flds[2]).decode(), flds[3]))
             elif flds[0] == "!drop":
                 db = bytes.fromhex(flds[1]).decode()
                 table = bytes.fromhex(flds[2]).decode()
@@ -520,13 +568,20 @@ def load_stream(path):
                 table = bytes.fromhex(th).decode()
                 col = bytes.fromhex(ch).decode(
                     "utf-8", "surrogateescape")
+                if kind in ("string", "bytes") \
+                        and len(val) // 2 > 262144:
+                    bad_value_tables.add((db, table))
+                if kind == "number" and len(val) // 2 > 8192:
+                    bad_value_tables.add((db, table))
                 typ = schema.get((db, table), {}).get(
                     "cols", {}).get(col, "")
                 tables.setdefault((db, table), {}).setdefault(
                     int(row), {})[col] = canon(kind, val, typ)
     return {"version": version, "parser": parser,
             "schema": schema, "rows": tables,
-            "receipt_rows": receipt_rows}
+            "receipt_rows": receipt_rows,
+            "skipped_items": skipped_items,
+            "bad_value_tables": bad_value_tables}
 
 
 def name_out(s):
@@ -599,8 +654,14 @@ def oracle(config_text, old_path, new_path, strict=False,
         receipt = {(rn(db), t): n
                    for (db, t), n in
                    snap["receipt_rows"].items()}
+        items = [(rn(db), n, r)
+                 for db, n, r in snap["skipped_items"]]
+        bad = {(rn(db), t)
+               for db, t in snap["bad_value_tables"]}
         return {**snap, "schema": schema, "rows": rows,
-                "receipt_rows": receipt}
+                "receipt_rows": receipt,
+                "skipped_items": items,
+                "bad_value_tables": bad}
 
     if db_name:
         for i in (0, 1):
@@ -655,10 +716,20 @@ def oracle(config_text, old_path, new_path, strict=False,
                 else:
                     eff_keys[t] = []
                     key_source[t] = "none_empty_or_one_sided"
+        for i in (0, 1):
+            spec = schemas[i].get(t)
+            if spec and "unsupported_charset" \
+                    in spec["unmodeled"]:
+                skipped[t] = "unsupported_charset"
+        if skipped.get(t) != "unsupported_charset" and any(
+                t in snaps[i]["bad_value_tables"]
+                for i in (0, 1)):
+            skipped[t] = "value_too_large"
     tables_out = []
     totals = dict(added=0, deleted=0, changed=0, unchanged=0,
                   rows_old=0, rows_new=0, orphans_old=0,
-                  orphans_new=0)
+                  orphans_new=0, skipped_tables=0,
+                  skipped_items=0)
     for (db, table) in all_tables:
         t = (db, table)
         old_list = list(snaps[0]["rows"].get(t, {}).values())
@@ -807,109 +878,317 @@ def oracle(config_text, old_path, new_path, strict=False,
             and schemas[0][(d, t)]["engine"]
             != schemas[1][(d, t)]["engine"]],
     }
-    # FK union: schema single-column + config
-    fk_present, fk_meta = {}, {}
-    comp_present, comp_meta = {}, {}
-    comp_order = []
+    # FK union: identity is endpoint + constraint name
+    # (v5); an unknown name (legacy stream / config FK)
+    # matches by endpoint and adopts the known name. v6:
+    # old-only / new-only constraints at one endpoint then
+    # pair (equal names first, then equal ON DELETE /
+    # ON UPDATE rule, then sorted name) so a name-only
+    # change is one foreign_keys_renamed entry and a
+    # name+rule change is one meta change naming both;
+    # only unpaired constraints are added / removed.
+    def constraint_name(meta):
+        if not meta:
+            return None
+        name_hex = meta.split("|")[0]
+        if name_hex == "-":
+            return ""
+        return bytes.fromhex(name_hex).decode(
+            "utf-8", "surrogateescape")
+
+    def meta_suffix(meta):
+        return meta.split("|", 1)[1] if "|" in meta else ""
+
+    def name_bytes(name):
+        return (name or "").encode("utf-8", "surrogateescape")
+
+    fk_entries, comp_entries = [], []
+
+    def fk_register(entries, endpoint, meta, side):
+        name = constraint_name(meta)
+        fallback = None
+        for e in entries:
+            if e["endpoint"] != endpoint:
+                continue
+            if name is not None and e["name"] is not None \
+                    and e["name"] == name:
+                e["present"][side] = True
+                e["meta"][side] = meta
+                e["names"][side] = name
+                return
+            if fallback is None and not e["present"][side] \
+                    and (name is None or e["name"] is None):
+                fallback = e
+        if fallback is not None:
+            if fallback["name"] is None:
+                fallback["name"] = name
+            fallback["present"][side] = True
+            fallback["meta"][side] = meta
+            fallback["names"][side] = name
+            return
+        e = {"endpoint": endpoint, "name": name,
+             "names": [None, None],
+             "present": [False, False], "meta": ["", ""]}
+        e["present"][side] = True
+        e["meta"][side] = meta
+        e["names"][side] = name
+        entries.append(e)
+
+    for key in cfg_fks:
+        fk_entries.append({"endpoint": key, "name": None,
+                           "names": [None, None],
+                           "present": [False, False],
+                           "meta": ["", ""]})
     for i, schema in enumerate(schemas):
         for (db, table), spec in schema.items():
             for meta, group in spec["fks"]:
                 if len(group) == 1:
                     ccol, (pdb, ptable), pcol = group[0]
-                    key = ((db, table, ccol), (pdb, ptable, pcol))
-                    fk_present.setdefault(
-                        key, [False, False])[i] = True
-                    fk_meta.setdefault(key, ["", ""])[i] = meta
+                    fk_register(
+                        fk_entries,
+                        ((db, table, ccol), (pdb, ptable, pcol)),
+                        meta, i)
                 else:
-                    key = ((db, table,
-                            tuple(g[0] for g in group)),
-                           (group[0][1][0], group[0][1][1],
-                            tuple(g[2] for g in group)))
-                    if key not in comp_present:
-                        comp_order.append(key)
-                    comp_present.setdefault(
-                        key, [False, False])[i] = True
-                    comp_meta.setdefault(key, ["", ""])[i] = meta
-    for key in cfg_fks:
-        fk_present.setdefault(key, [False, False])
-        fk_meta.setdefault(key, ["", ""])
+                    fk_register(
+                        comp_entries,
+                        ((db, table,
+                          tuple(g[0] for g in group)),
+                         (group[0][1][0], group[0][1][1],
+                          tuple(g[2] for g in group))),
+                        meta, i)
 
-    def fk_entry(c, p):
+    def fk_pair_renames(entries):
+        olds = [e for e in entries
+                if e["present"] == [True, False]
+                and e["names"][0] is not None]
+        news = [e for e in entries
+                if e["present"] == [False, True]
+                and e["names"][1] is not None]
+        olds.sort(key=lambda e: name_bytes(e["names"][0]))
+        paired_new = set()
+        absorbed = set()
+        for phase in range(3):
+            for o in olds:
+                if o["present"][1]:
+                    continue
+                candidates = []
+                for n in news:
+                    if id(n) in paired_new:
+                        continue
+                    if n["endpoint"] != o["endpoint"]:
+                        continue
+                    if phase == 0 and \
+                            n["names"][1] != o["names"][0]:
+                        continue
+                    if phase == 1 and not (
+                            o["meta"][0] and n["meta"][1]
+                            and meta_suffix(o["meta"][0])
+                            == meta_suffix(n["meta"][1])):
+                        continue
+                    candidates.append(n)
+                if not candidates:
+                    continue
+                candidates.sort(
+                    key=lambda e: name_bytes(e["names"][1]))
+                n = candidates[0]
+                paired_new.add(id(n))
+                absorbed.add(id(n))
+                o["present"][1] = True
+                o["meta"][1] = n["meta"][1]
+                o["names"][1] = n["names"][1]
+                o["name"] = n["names"][1]
+        return [e for e in entries if id(e) not in absorbed]
+
+    fk_entries = fk_pair_renames(fk_entries)
+    comp_entries = fk_pair_renames(comp_entries)
+
+    def fk_sort_key(e):
+        c, pp = e["endpoint"]
+        return (c, pp, name_bytes(e["name"]))
+
+    fk_entries.sort(key=fk_sort_key)
+    comp_entries.sort(key=fk_sort_key)
+
+    def fk_entry(c, pp, name):
         return {"child": {"db": c[0], "table": c[1],
                           "column": name_out(c[2])},
-                "parent": {"db": p[0], "table": p[1],
-                           "column": name_out(p[2])}}
+                "parent": {"db": pp[0], "table": pp[1],
+                           "column": name_out(pp[2])},
+                "constraint": name_out(name) if name else None}
 
-    schema_out["foreign_keys_added"] = [
-        fk_entry(c, p) for (c, p), pres
-        in sorted(fk_present.items()) if pres[1] and not pres[0]]
-    schema_out["foreign_keys_removed"] = [
-        fk_entry(c, p) for (c, p), pres
-        in sorted(fk_present.items()) if pres[0] and not pres[1]]
-    schema_out["foreign_key_meta_changed"] = [
-        {**fk_entry(c, p),
-         "old_meta": fk_meta[(c, p)][0],
-         "new_meta": fk_meta[(c, p)][1]}
-        for (c, p), pres in sorted(fk_present.items())
-        if all(pres) and fk_meta[(c, p)][0]
-        and fk_meta[(c, p)][1]
-        and fk_meta[(c, p)][0] != fk_meta[(c, p)][1]]
-
-    def comp_out(pres_want):
-        out = []
-        for key in comp_order:
-            if comp_present[key] == pres_want:
-                c, p = key
-                out.append({
-                    "child": {"db": c[0], "table": c[1],
-                              "columns": [name_out(x)
-                                          for x in c[2]]},
-                    "parent": {"db": p[0], "table": p[1],
-                               "columns": [name_out(x)
-                                           for x in p[2]]}})
-        return out
-
-    # delta emits composite FKs in registration order
-    schema_out["composite_foreign_keys_added"] = comp_out(
-        [False, True])
-    schema_out["composite_foreign_keys_removed"] = comp_out(
-        [True, False])
-    def comp_entry(key):
-        c, p = key
+    def comp_entry(c, pp, name):
         return {"child": {"db": c[0], "table": c[1],
                           "columns": [name_out(x)
                                       for x in c[2]]},
-                "parent": {"db": p[0], "table": p[1],
+                "parent": {"db": pp[0], "table": pp[1],
                            "columns": [name_out(x)
-                                       for x in p[2]]}}
+                                       for x in pp[2]]},
+                "constraint": name_out(name) if name else None}
+
+    def fk_renamed(e):
+        return (all(e["present"])
+                and e["names"][0] is not None
+                and e["names"][1] is not None
+                and e["names"][0] != e["names"][1]
+                and e["meta"][0] and e["meta"][1]
+                and meta_suffix(e["meta"][0])
+                == meta_suffix(e["meta"][1]))
+
+    def fk_meta_changed(e):
+        return (all(e["present"])
+                and e["meta"][0] and e["meta"][1]
+                and meta_suffix(e["meta"][0])
+                != meta_suffix(e["meta"][1]))
+
+    def renamed_entry(base, e):
+        out = {k: v for k, v in base.items()
+               if k != "constraint"}
+        out["constraint_old"] = \
+            name_out(e["names"][0]) if e["names"][0] else None
+        out["constraint_new"] = \
+            name_out(e["names"][1]) if e["names"][1] else None
+        out["old_meta"] = e["meta"][0]
+        out["new_meta"] = e["meta"][1]
+        return out
+
+    def meta_entry(base, e):
+        return {**base,
+                "constraint_old":
+                    name_out(e["names"][0])
+                    if e["names"][0] else None,
+                "constraint_new":
+                    name_out(e["names"][1])
+                    if e["names"][1] else None,
+                "old_meta": e["meta"][0],
+                "new_meta": e["meta"][1]}
+
+    schema_out["foreign_keys_added"] = [
+        fk_entry(e["endpoint"][0], e["endpoint"][1], e["name"])
+        for e in fk_entries
+        if e["present"][1] and not e["present"][0]]
+    schema_out["foreign_keys_removed"] = [
+        fk_entry(e["endpoint"][0], e["endpoint"][1], e["name"])
+        for e in fk_entries
+        if e["present"][0] and not e["present"][1]]
+    schema_out["foreign_keys_renamed"] = [
+        renamed_entry(
+            fk_entry(e["endpoint"][0], e["endpoint"][1],
+                     e["name"]), e)
+        for e in fk_entries if fk_renamed(e)]
+    schema_out["foreign_key_meta_changed"] = [
+        meta_entry(
+            fk_entry(e["endpoint"][0], e["endpoint"][1],
+                     e["name"]), e)
+        for e in fk_entries if fk_meta_changed(e)]
+    schema_out["composite_foreign_keys_added"] = [
+        comp_entry(e["endpoint"][0], e["endpoint"][1],
+                   e["name"])
+        for e in comp_entries
+        if e["present"][1] and not e["present"][0]]
+    schema_out["composite_foreign_keys_removed"] = [
+        comp_entry(e["endpoint"][0], e["endpoint"][1],
+                   e["name"])
+        for e in comp_entries
+        if e["present"][0] and not e["present"][1]]
+    schema_out["composite_foreign_keys_renamed"] = [
+        renamed_entry(
+            comp_entry(e["endpoint"][0], e["endpoint"][1],
+                       e["name"]), e)
+        for e in comp_entries if fk_renamed(e)]
     schema_out["composite_foreign_key_meta_changed"] = [
-        {**comp_entry(key),
-         "old_meta": comp_meta[key][0],
-         "new_meta": comp_meta[key][1]}
-        for key in comp_order
-        if all(comp_present[key]) and comp_meta[key][0]
-        and comp_meta[key][1]
-        and comp_meta[key][0] != comp_meta[key][1]]
-    # indexes: multiset diff per table (reorder is not a diff)
+        meta_entry(
+            comp_entry(e["endpoint"][0], e["endpoint"][1],
+                       e["name"]), e)
+        for e in comp_entries if fk_meta_changed(e)]
+    # indexes: multiset diff per table (reorder is not a
+    # diff); a name-only change at one definition pairs as
+    # one indexes_renamed entry (v6, like fk_renamed)
     from collections import Counter
-    idx_added, idx_removed = [], []
+
+    def idx_parse(desc):
+        parts = desc.split(":", 2)
+        if len(parts) != 3:
+            return None
+        kind, name_field, rest = parts
+        definition = f"{kind}:{rest}"
+        if name_field == "-":
+            return (definition, None)
+        try:
+            name = bytes.fromhex(name_field).decode(
+                "utf-8", "surrogateescape")
+        except ValueError:
+            return None
+        return (definition, name)
+
+    idx_added, idx_removed, idx_renamed = [], [], []
     for (db, table) in all_tables:
         old_idx = Counter(schemas[0].get(
             (db, table), {}).get("indexes", []))
         new_idx = Counter(schemas[1].get(
             (db, table), {}).get("indexes", []))
-        for desc in sorted((new_idx - old_idx).elements()):
+        left_old = list((old_idx - new_idx).elements())
+        left_new = list((new_idx - old_idx).elements())
+
+        def idx_sort_key(desc):
+            parsed = idx_parse(desc)
+            if parsed is None:
+                return (desc, b"", desc)
+            return (parsed[0], name_bytes(parsed[1]), desc)
+
+        left_old.sort(key=idx_sort_key)
+        left_new.sort(key=idx_sort_key)
+        paired_new = [False] * len(left_new)
+        table_renamed, table_removed = [], []
+        for desc in left_old:
+            parsed = idx_parse(desc)
+            hit = None
+            if parsed is not None:
+                for j, ndesc in enumerate(left_new):
+                    if paired_new[j]:
+                        continue
+                    nparsed = idx_parse(ndesc)
+                    if nparsed is not None and \
+                            nparsed[0] == parsed[0]:
+                        hit = j
+                        break
+            if hit is None:
+                table_removed.append(desc)
+            else:
+                paired_new[hit] = True
+                nparsed = idx_parse(left_new[hit])
+                table_renamed.append({
+                    "_sort": (name_bytes(parsed[1]),
+                              name_bytes(nparsed[1]), desc),
+                    "db": db, "table": table,
+                    "old_name": name_out(parsed[1])
+                        if parsed[1] else None,
+                    "new_name": name_out(nparsed[1])
+                        if nparsed[1] else None,
+                    "old_index": desc,
+                    "new_index": left_new[hit]})
+        table_renamed.sort(key=lambda e: e["_sort"])
+        for e in table_renamed:
+            del e["_sort"]
+        idx_renamed.extend(table_renamed)
+        for desc in sorted(
+                d for j, d in enumerate(left_new)
+                if not paired_new[j]):
             idx_added.append({"db": db, "table": table,
                               "index": desc})
-        for desc in sorted((old_idx - new_idx).elements()):
+        for desc in sorted(table_removed):
             idx_removed.append({"db": db, "table": table,
                                 "index": desc})
     schema_out["indexes_added"] = idx_added
     schema_out["indexes_removed"] = idx_removed
+    schema_out["indexes_renamed"] = idx_renamed
     fk_out = []
     fk_skipped_any = False
-    for (cdb, ct, cc), (pdb, pt, pc) in sorted(fk_present):
-        entry = fk_entry((cdb, ct, cc), (pdb, pt, pc))
+    for e in fk_entries:
+        (cdb, ct, cc), (pdb, pt, pc) = e["endpoint"]
+        entry = fk_entry((cdb, ct, cc), (pdb, pt, pc),
+                         e["name"])
+        # constraint moves after skipped in delta's output;
+        # dict equality does not care about key order
         fk_skip = (cdb, ct) in skipped or (pdb, pt) in skipped
         fk_skipped_any = fk_skipped_any or fk_skip
         for i, label in enumerate(["old", "new"]):
@@ -932,12 +1211,31 @@ def oracle(config_text, old_path, new_path, strict=False,
             entry[f"orphans_{label}"] = orphans
             entry[f"child_nonnull_{label}"] = nonnull
             totals[f"orphans_{label}"] += orphans
-        pres = fk_present[((cdb, ct, cc), (pdb, pt, pc))]
-        entry["present_old"], entry["present_new"] = pres
+        entry["present_old"], entry["present_new"] = \
+            e["present"]
         entry["skipped"] = fk_skip
+        entry["constraint_old"] = \
+            name_out(e["names"][0]) if e["names"][0] else None
+        entry["constraint_new"] = \
+            name_out(e["names"][1]) if e["names"][1] else None
         fk_out.append(entry)
+    # skipped items (view/trigger), deduped per side
+    item_map = {}
+    for i in (0, 1):
+        for db, name, reason in snaps[i]["skipped_items"]:
+            ent = item_map.setdefault(
+                (db, name, reason),
+                {"db": db, "name": name, "reason": reason,
+                 "present_old": False, "present_new": False})
+            ent["present_old" if i == 0
+                else "present_new"] = True
+    skipped_items_out = [item_map[k]
+                         for k in sorted(item_map)]
+    totals["skipped_tables"] = len(skipped)
+    totals["skipped_items"] = len(skipped_items_out)
     identical_modeled = (
-        totals["added"] + totals["deleted"]
+        not skipped and not skipped_items_out
+        and totals["added"] + totals["deleted"]
         + totals["changed"] == 0
         and not any(schema_out.values()))
     full_unknown = any(
@@ -947,8 +1245,9 @@ def oracle(config_text, old_path, new_path, strict=False,
         for spec_o, spec_n in
         ((schemas[0].get(t), schemas[1].get(t))
          for t in all_tables))
+    full_unknown = full_unknown or bool(skipped_items_out)
     complete = not full_unknown and not skipped \
-        and not fk_skipped_any
+        and not fk_skipped_any and not skipped_items_out
     return {"identical": identical_modeled and complete,
             "identical_modeled": identical_modeled,
             "complete": complete,
@@ -976,6 +1275,7 @@ def oracle(config_text, old_path, new_path, strict=False,
                 "unique_and_other_indexes", "foreign_keys",
                 "foreign_key_names_and_actions", "engine"],
             "schema_unmodeled": list(UNMODELED),
+            "schema_ignored": list(IGNORED),
             "unmodeled_presence":
                 "per-table presence only; contents not "
                 "compared, presence makes complete=false and "
@@ -989,11 +1289,18 @@ def oracle(config_text, old_path, new_path, strict=False,
             "schema": schema_out,
             "skipped_tables": [
                 {"db": d, "table": t, "reason": skipped[(d, t)],
-                 "rows_old": snaps[0]["receipt_rows"].get(
-                     (d, t), 0) if (d, t) in schemas[0] else 0,
-                 "rows_new": snaps[1]["receipt_rows"].get(
-                     (d, t), 0) if (d, t) in schemas[1] else 0}
-                for d, t in sorted(skipped)],
+                 "rows_old": ro, "rows_new": rn,
+                 "row_counts_differ": ro != rn,
+                 "note": ("receipt row counts differ: rows "
+                          "provably differ, contents not "
+                          "compared") if ro != rn else None}
+                for d, t in sorted(skipped)
+                for ro, rn in [(
+                    snaps[0]["receipt_rows"].get((d, t), 0)
+                    if (d, t) in schemas[0] else 0,
+                    snaps[1]["receipt_rows"].get((d, t), 0)
+                    if (d, t) in schemas[1] else 0)]],
+            "skipped_items": skipped_items_out,
             "foreign_keys": fk_out}
 
 
@@ -1028,7 +1335,8 @@ def gate():
         t = got["totals"]
         check(t == {"added": 6, "deleted": 6, "changed": 7,
                     "unchanged": 5, "rows_old": 18, "rows_new": 18,
-                    "orphans_old": 1, "orphans_new": 3},
+                    "orphans_old": 1, "orphans_new": 3,
+                    "skipped_tables": 0, "skipped_items": 0},
               f"known totals mismatch: {t}")
         check(got["keys_compared_by"] == "bytes"
               and got["inputs_complete"] is True
@@ -1044,7 +1352,9 @@ def gate():
               and "unique_and_other_indexes"
                   in got["schema_modeled"]
               and "check_constraints"
-                  in got["schema_unmodeled"], "meta fields")
+                  in got["schema_unmodeled"]
+              and got["schema_ignored"] == IGNORED,
+              "meta fields")
         users = [x for x in got["tables"]
                  if x["table"] == "users"][0]
         check((users["added"], users["deleted"], users["changed"],
@@ -1182,8 +1492,11 @@ def gate():
         number_pairs(tmp)
         backtick_names(tmp)
         v4_cases(tmp)
+        v5_cases(tmp)
+        v6_cases(tmp)
         mask_integration(tmp)
         mask_v4_cases(tmp)
+        mask_v5_cases(tmp)
         print("GATE PASS")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1532,9 +1845,11 @@ def v2_cases(tmp):
     got = json.loads(p.stdout)
     check(p.returncode == 1 and got["identical"] is False
           and got["complete"] is False
+          and got["identical_modeled"] is False
           and got["skipped_tables"] == [{
               "db": "synthetic", "table": "t",
-              "reason": "no_key", "rows_old": 1, "rows_new": 1}]
+              "reason": "no_key", "rows_old": 1, "rows_new": 1,
+              "row_counts_differ": False, "note": None}]
           and got["tables"][0]["skipped"] is True,
           f"no-PK skip: {got}")
     check(got == oracle("", oldp, newp), "no-PK skip oracle")
@@ -2066,7 +2381,11 @@ def v4_cases(tmp):
           and got["skipped_tables"] == [{
               "db": "synthetic", "table": "odd",
               "reason": "no_key", "rows_old": 2,
-              "rows_new": 1}]
+              "rows_new": 1, "row_counts_differ": True,
+              "note": "receipt row counts differ: rows "
+                      "provably differ, contents not "
+                      "compared"}]
+          and got["identical_modeled"] is False
           and got == oracle("", oldp, newp),
           f"skip odd: {got}")
     expect_refusal(tmp, emit(snap_o, schema),
@@ -2387,6 +2706,1075 @@ def v4_cases(tmp):
     print(f"ok short-row disk peak={peak} <= estimate={estimate}")
 
 
+def v5_cases(tmp):
+    # Duet seq882 + Dots seq892: identical_modeled over
+    # skipped tables, over-long value drain, db-map typo,
+    # ignored counter/collation naming, composite FK CSV
+    # parity, duplicate named FK constraints, !skip items,
+    # unsupported_charset skip.
+    def csv_rows(text):
+        return list(csv.DictReader(io.StringIO(text)))
+
+    def csv_has(rows, section, metric=None, value=None,
+                column=None, parent_column=None):
+        for r in rows:
+            if r["section"] != section:
+                continue
+            if metric is not None and r["metric"] != metric:
+                continue
+            if value is not None and r["value"] != str(value):
+                continue
+            if column is not None and r["column"] != column:
+                continue
+            if parent_column is not None and \
+                    r["parent_column"] != parent_column:
+                continue
+            return True
+        return False
+
+    # 1) identical_modeled false over a skipped table whose
+    # receipt counts already prove a difference (Duet check:
+    # g equal, log no key 2 vs 5 rows), JSON and CSV
+    g_spec = ([(b"id", "int notnull")], [b"id"], [])
+    log_spec = ([(b"m", "varchar(20)")], [], [])
+    schema = {b"g": g_spec, b"log": log_spec}
+    old = emit({b"g": [{b"id": N("1")}],
+                b"log": [{b"m": S("a")}, {b"m": S("b")}]},
+               schema)
+    new = emit({b"g": [{b"id": N("1")}],
+                b"log": [{b"m": S(str(i))} for i in range(5)]},
+               schema)
+    p, oldp, newp = run_pair(tmp, old, new)
+    got = json.loads(p.stdout)
+    check(p.returncode == 1 and got["identical"] is False
+          and got["identical_modeled"] is False
+          and got["complete"] is False
+          and got["totals"]["unchanged"] == 1
+          and got["skipped_tables"] == [{
+              "db": "synthetic", "table": "log",
+              "reason": "no_key", "rows_old": 2,
+              "rows_new": 5, "row_counts_differ": True,
+              "note": "receipt row counts differ: rows "
+                      "provably differ, contents not "
+                      "compared"}]
+          and got == oracle("", oldp, newp),
+          f"v5 identical_modeled skipped: {got['skipped_tables']}")
+    p, _o, _n = run_pair(tmp, old, new, args=["--csv"])
+    rows = csv_rows(p.stdout)
+    check(p.returncode == 1
+          and csv_has(rows, "total", "identical_modeled", 0)
+          and csv_has(rows, "skipped_table_row_counts_differ",
+                      "no_key", 1),
+          "v5 csv identical_modeled=0 over skipped table")
+    print("ok v5 identical_modeled false over skipped table "
+          "(row-count diff named, JSON+CSV)")
+
+    # skipped value_too_large with equal counts: still not
+    # proven identical
+    big_spec = {b"g": g_spec,
+                b"big": ([(b"id", "int notnull"),
+                          (b"v", "blob")], [b"id"], [])}
+    def big_snap(fill, nbytes):
+        return {b"g": [{b"id": N("1")}],
+                b"big": [{b"id": N("1"),
+                          b"v": S(fill * nbytes)}]}
+    p, oldp, newp = run_pair(
+        tmp, emit(big_snap(b"A", 262145), big_spec),
+        emit(big_snap(b"B", 262145), big_spec))
+    got = json.loads(p.stdout)
+    check(p.returncode == 1
+          and got["identical_modeled"] is False
+          and got["complete"] is False
+          and got["skipped_tables"][0]["reason"]
+              == "value_too_large"
+          and got["skipped_tables"][0]["row_counts_differ"]
+              is False
+          and got["skipped_tables"][0]["note"] is None
+          and got["totals"]["unchanged"] == 1,
+          f"v5 value_too_large modelled: {got['skipped_tables']}")
+    print("ok v5 skipped value_too_large identical_modeled=false")
+
+    # 2) over-long value line: 310,000-byte value (line past
+    # the 600000 cap) drains, hashes, skips; report issued.
+    # A 5,000,000-byte value drains across many chunks.
+    for nbytes in (310000, 5000000):
+        p, oldp, newp = run_pair(
+            tmp, emit(big_snap(b"A", nbytes), big_spec),
+            emit(big_snap(b"B", nbytes), big_spec))
+        got = json.loads(p.stdout) if p.stdout else {}
+        check(p.returncode == 1
+              and got.get("identical_modeled") is False
+              and got.get("complete") is False
+              and got.get("skipped_tables", [{}])[0].get(
+                  "reason") == "value_too_large"
+              and got.get("totals", {}).get("unchanged") == 1
+              and "AAAA" not in p.stdout
+              and "BBBB" not in p.stdout,
+              f"v5 over-long {nbytes}: exit={p.returncode} "
+              f"{p.stderr[:200]}")
+        print(f"ok v5 over-long value drained+skipped "
+              f"({nbytes} bytes, good table counted)")
+    p, _o, _n = run_pair(tmp, emit(big_snap(b"A", 310000),
+                                  big_spec),
+                         emit(big_snap(b"B", 310000), big_spec),
+                         args=["--csv"])
+    rows = csv_rows(p.stdout)
+    check(p.returncode == 1
+          and csv_has(rows, "total", "identical_modeled", 0)
+          and csv_has(rows, "skipped_table",
+                      "value_too_large", 1),
+          "v5 csv over-long skip")
+    # truncated inside the over-long value: refusal, no report
+    lines = emit(big_snap(b"A", 310000), big_spec)
+    trunc = lines[:-1]
+    trunc[-1] = trunc[-1][:1000]
+    p, _o, _n = run_pair(tmp, trunc, trunc)
+    check(p.returncode == 2 and p.stdout == "",
+          f"v5 truncated over-long: exit={p.returncode}")
+    # extra tab field inside an over-long value: refusal
+    lines = emit(big_snap(b"A", 310000), big_spec)
+    bad = list(lines)
+    for i, ln in enumerate(bad):
+        if not ln.startswith("!") and len(ln) > 600000:
+            bad[i] = ln + "\textra"
+    expect_refusal(tmp, reseal(bad), reseal(bad),
+                   "over-long value extra field")
+    print("ok v5 over-long truncation/extra-field refuse")
+
+    # 3) --db-map / config db naming a database in neither
+    # snapshot refuses exit 2 (equal files included)
+    expect_refusal(tmp, old, old, "db-map neither dump",
+                   extra_args=["--db-map", "nosuch=shop2"])
+    expect_refusal(tmp, old, old, "config db neither dump",
+                   config_text="db nosuch=shop2\n")
+    print("ok v5 db-map unknown database refuses")
+
+    # 4) ignored counter/collation named in JSON and CSV
+    p, _o, _n = run_pair(tmp, old, old)
+    got = json.loads(p.stdout)
+    check(got["schema_ignored"] == IGNORED,
+          "v5 schema_ignored named")
+    p, _o, _n = run_pair(tmp, old, old, args=["--csv"])
+    rows = csv_rows(p.stdout)
+    check(csv_has(rows, "meta",
+                  "ignored_auto_increment_counter", 1)
+          and csv_has(
+              rows, "meta",
+              "ignored_table_default_collation_"
+              "without_text_columns", 1),
+          "v5 csv ignored meta rows")
+    print("ok v5 AUTO_INCREMENT counter / default collation "
+          "named ignored (JSON+CSV)")
+
+    # 6) composite FK CSV parity: ON DELETE change, add,
+    # drop -- JSON and CSV name the same schema change
+    parent = ([(b"a", "int notnull"), (b"b", "int notnull")],
+              [b"a", b"b"], [])
+    child_cols = [(b"id", "int notnull"), (b"x", "int"),
+                  (b"y", "int"), (b"note", "varchar(50)")]
+    def comp_spec(meta):
+        group = [(b"x", b"p", b"a"), (b"y", b"p", b"b")]
+        if meta:
+            group = {"meta": meta, "pairs": group}
+        return (child_cols, [b"id"], [group])
+    no_fk = (child_cols, [b"id"], [])
+    snap = {b"p": [{b"a": N("1"), b"b": N("2")}],
+            b"t": [{b"id": N("1"), b"x": N("1"), b"y": N("2"),
+                    b"note": S("secret-compfk")}]}
+    meta_r = f"{b'fk_c'.hex()}|no_action|no_action|simple"
+    meta_c = f"{b'fk_c'.hex()}|cascade|no_action|simple"
+    cases = [
+        ("meta", comp_spec(meta_r), comp_spec(meta_c),
+         "composite_foreign_key_meta_changed",
+         "schema_composite_fk_meta_changed"),
+        ("added", no_fk, comp_spec(meta_c),
+         "composite_foreign_keys_added",
+         "schema_composite_fk_added"),
+        ("removed", comp_spec(meta_c), no_fk,
+         "composite_foreign_keys_removed",
+         "schema_composite_fk_removed"),
+    ]
+    for label, spec_o, spec_n, jkey, section in cases:
+        lines_o = emit(snap, {b"p": parent, b"t": spec_o})
+        lines_n = emit(snap, {b"p": parent, b"t": spec_n})
+        p, oldp, newp = run_pair(tmp, lines_o, lines_n)
+        got = json.loads(p.stdout)
+        check(p.returncode == 1 and got["identical"] is False
+              and got["identical_modeled"] is False
+              and got["complete"] is True
+              and len(got["schema"][jkey]) == 1
+              and got["schema"][jkey][0]["constraint"] == "fk_c"
+              and got["schema"][jkey][0]["child"]["columns"]
+                  == ["x", "y"]
+              and got == oracle("", oldp, newp),
+              f"v5 composite {label} json: {got['schema']}")
+        p, _o, _n = run_pair(tmp, lines_o, lines_n,
+                             args=["--csv"])
+        rows = csv_rows(p.stdout)
+        check(p.returncode == 1
+              and csv_has(rows, section, "fk_c", 1,
+                          column="x+y", parent_column="a+b")
+              and csv_has(rows, "total", "identical", 0)
+              and "secret-compfk" not in p.stdout,
+              f"v5 composite {label} csv parity")
+        print(f"ok v5 composite FK {label}: JSON+CSV parity")
+
+    # 7) duplicate named constraints over identical
+    # endpoints are two FKs (single + composite)
+    p_spec = ([(b"id", "int notnull")], [b"id"], [])
+    t_cols = [(b"id", "int notnull"), (b"pid", "int")]
+    def dup_spec(metas):
+        groups = [{"meta": m, "pairs": [(b"pid", b"p", b"id")]}
+                  for m in metas]
+        return (t_cols, [b"id"], groups)
+    m_a = f"{b'fk_a'.hex()}|no_action|no_action|simple"
+    m_b = f"{b'fk_b'.hex()}|no_action|no_action|simple"
+    m_b_casc = f"{b'fk_b'.hex()}|cascade|no_action|simple"
+    dup_snap = {b"p": [{b"id": N("1")}],
+                b"t": [{b"id": N("1"), b"pid": N("9")}]}
+    both = emit(dup_snap, {b"p": p_spec,
+                           b"t": dup_spec([m_a, m_b])})
+    p, oldp, newp = run_pair(tmp, both, both)
+    got = json.loads(p.stdout)
+    check(p.returncode == 0 and got["identical"] is True
+          and [f["constraint"] for f in got["foreign_keys"]]
+              == ["fk_a", "fk_b"]
+          and got["totals"]["orphans_old"] == 2
+          and got == oracle("", oldp, newp),
+          f"v5 duplicate named FKs identical: {got}")
+    p, oldp, newp = run_pair(
+        tmp, both,
+        emit(dup_snap, {b"p": p_spec,
+                        b"t": dup_spec([m_a, m_b_casc])}))
+    got = json.loads(p.stdout)
+    check(p.returncode == 1
+          and [e["constraint"] for e in
+               got["schema"]["foreign_key_meta_changed"]]
+              == ["fk_b"]
+          and got == oracle("", oldp, newp),
+          f"v5 duplicate named FK meta: {got['schema']}")
+    p, oldp, newp = run_pair(
+        tmp, both,
+        emit(dup_snap, {b"p": p_spec, b"t": dup_spec([m_a])}))
+    got = json.loads(p.stdout)
+    check(p.returncode == 1
+          and [e["constraint"] for e in
+               got["schema"]["foreign_keys_removed"]]
+              == ["fk_b"]
+          and got == oracle("", oldp, newp),
+          f"v5 duplicate named FK drop: {got['schema']}")
+    p, _o, _n = run_pair(
+        tmp, both,
+        emit(dup_snap, {b"p": p_spec, b"t": dup_spec([m_a])}),
+        args=["--csv"])
+    check(csv_has(csv_rows(p.stdout), "schema_fk_removed",
+                  "fk_b", 1, column="pid"),
+          "v5 duplicate named FK csv names constraint")
+    print("ok v5 duplicate named single FKs (identity = "
+          "endpoint + constraint name)")
+    # composite duplicates
+    def dup_comp_spec(metas):
+        groups = [{"meta": m,
+                   "pairs": [(b"x", b"p", b"a"),
+                             (b"y", b"p", b"b")]}
+                  for m in metas]
+        return (child_cols, [b"id"], groups)
+    cboth = emit(snap, {b"p": parent,
+                        b"t": dup_comp_spec([m_a, m_b])})
+    p, oldp, newp = run_pair(tmp, cboth, cboth)
+    got = json.loads(p.stdout)
+    check(p.returncode == 0 and got["identical"] is True
+          and got == oracle("", oldp, newp),
+          "v5 duplicate named composite FKs identical")
+    p, oldp, newp = run_pair(
+        tmp, cboth,
+        emit(snap, {b"p": parent,
+                    b"t": dup_comp_spec([m_a])}))
+    got = json.loads(p.stdout)
+    check(p.returncode == 1
+          and [e["constraint"] for e in
+               got["schema"]["composite_foreign_keys_removed"]]
+              == ["fk_b"]
+          and got == oracle("", oldp, newp),
+          "v5 duplicate named composite FK drop")
+    print("ok v5 duplicate named composite FKs")
+    # duplicate UNNAMED constraints: declared unsupported
+    m_unnamed = "-|no_action|no_action|simple"
+    expect_refusal(
+        tmp, emit(dup_snap, {b"p": p_spec,
+                             b"t": dup_spec([m_unnamed,
+                                             m_unnamed])}),
+        both, "duplicate unnamed FK constraints unsupported")
+    # FK rename pairs as one foreign_keys_renamed entry
+    # (v6; v5 reported added+removed), not a meta change
+    p, oldp, newp = run_pair(
+        tmp, emit(dup_snap, {b"p": p_spec,
+                             b"t": dup_spec([m_a])}),
+        emit(dup_snap, {b"p": p_spec,
+                        b"t": dup_spec([m_b])}))
+    got = json.loads(p.stdout)
+    check(p.returncode == 1 and got["identical"] is False
+          and got["schema"]["foreign_keys_added"] == []
+          and got["schema"]["foreign_keys_removed"] == []
+          and [(e["constraint_old"], e["constraint_new"])
+               for e in
+               got["schema"]["foreign_keys_renamed"]]
+              == [("fk_a", "fk_b")]
+          and got["schema"]["foreign_key_meta_changed"] == []
+          and got == oracle("", oldp, newp),
+          f"v6 FK rename: {got['schema']}")
+    print("ok v6 FK rename = one renamed entry; unnamed "
+          "duplicates refuse (declared unsupported)")
+
+    # !skip items (view/trigger) + unsupported_charset table
+    skip_lines = [
+        f"!skip\t{DB.hex()}\t{b'v'.hex()}\tview",
+        f"!skip\t{DB.hex()}\t{b'trg'.hex()}\ttrigger",
+    ]
+    good_rows = {b"g": [{b"id": N("1")}]}
+    with_skip = emit(good_rows, {b"g": g_spec},
+                     extra_lines=skip_lines)
+    without = emit(good_rows, {b"g": g_spec})
+    p, oldp, newp = run_pair(tmp, with_skip, with_skip)
+    got = json.loads(p.stdout)
+    check(p.returncode == 1 and got["identical"] is False
+          and got["identical_modeled"] is False
+          and got["complete"] is False
+          and got["full_schema_unknown"] is True
+          and got["totals"]["unchanged"] == 1
+          and got["skipped_items"] == [
+              {"db": "synthetic", "name": "trg",
+               "reason": "trigger", "present_old": True,
+               "present_new": True},
+              {"db": "synthetic", "name": "v",
+               "reason": "view", "present_old": True,
+               "present_new": True}]
+          and got == oracle("", oldp, newp),
+          f"v5 skipped items: {got.get('skipped_items')}")
+    p, _o, _n = run_pair(tmp, with_skip, without,
+                         args=["--csv"])
+    rows = csv_rows(p.stdout)
+    check(p.returncode == 1
+          and csv_has(rows, "skipped_item", "view", 1)
+          and csv_has(rows, "skipped_item_present_new",
+                      "view", 0)
+          and csv_has(rows, "total", "skipped_items", 2),
+          "v5 csv skipped items")
+    expect_refusal(tmp, with_skip, with_skip,
+                   "skipped item strict",
+                   extra_args=["--strict"])
+    print("ok v5 !skip view/trigger named, complete=false, "
+          "strict refuses")
+    cs_spec = {b"g": g_spec,
+               b"tl": ([(b"id", "int notnull"),
+                        (b"m", "varchar(20)")], [b"id"], [],
+                       [], "engine=innodb,unsupported_charset")}
+    cs_old = emit({b"g": [{b"id": N("1")}],
+                   b"tl": [{b"id": N("1"), b"m": S("x")}]},
+                  cs_spec)
+    cs_new = emit({b"g": [{b"id": N("1")}],
+                   b"tl": [{b"id": N("1"), b"m": S("y")},
+                           {b"id": N("2"), b"m": S("z")}]},
+                  cs_spec)
+    p, oldp, newp = run_pair(tmp, cs_old, cs_new)
+    got = json.loads(p.stdout)
+    check(p.returncode == 1 and got["complete"] is False
+          and got["identical_modeled"] is False
+          and got["skipped_tables"][0]["reason"]
+              == "unsupported_charset"
+          and got["skipped_tables"][0]["row_counts_differ"]
+              is True
+          and got["totals"]["unchanged"] == 1
+          and got == oracle("", oldp, newp),
+          f"v5 unsupported_charset skip: {got['skipped_tables']}")
+    print("ok v5 unsupported_charset table skipped+named")
+
+
+def v6_cases(tmp):
+    # Duet seq901 + Dots seq898: FK/index rename pairing,
+    # README speed honesty, overlong-line corruption gate,
+    # db-map old-only + collisions / cyclic swaps / FK refs.
+    def csv_rows(text):
+        return list(csv.DictReader(io.StringIO(text)))
+
+    def csv_has(rows, section, metric=None, value=None,
+                column=None, parent_column=None):
+        for r in rows:
+            if r["section"] != section:
+                continue
+            if metric is not None and r["metric"] != metric:
+                continue
+            if value is not None and r["value"] != str(value):
+                continue
+            if column is not None and r["column"] != column:
+                continue
+            if parent_column is not None and \
+                    r["parent_column"] != parent_column:
+                continue
+            return True
+        return False
+
+    def meta(name, delete="no_action", update="no_action"):
+        name_hex = "-" if name is None else name.encode().hex()
+        return f"{name_hex}|{delete}|{update}|simple"
+
+    # ---- 1) single-column FK rename pairing ----
+    parent = ([(b"id", "int notnull")], [b"id"], [])
+    child_cols = [(b"id", "int notnull"), (b"pid", "int")]
+
+    def fk_spec(metas):
+        groups = [{"meta": m,
+                   "pairs": [(b"pid", b"p", b"id")]}
+                  for m in metas]
+        return (child_cols, [b"id"], groups)
+
+    fk_snap = {b"p": [{b"id": N("1")}],
+               b"c2": [{b"id": N("1"), b"pid": N("9")}]}
+    # server renumbering: same endpoints/rules, new name
+    old = emit(fk_snap, {b"p": parent,
+                         b"c2": fk_spec([meta("c2_ibfk_1")])})
+    new = emit(fk_snap, {b"p": parent,
+                         b"c2": fk_spec([meta("c2_ibfk_3")])})
+    p, oldp, newp = run_pair(tmp, old, new)
+    got = json.loads(p.stdout)
+    sch = got["schema"]
+    check(p.returncode == 1 and got["identical"] is False
+          and got["identical_modeled"] is False
+          and got["complete"] is True
+          and sch["foreign_keys_added"] == []
+          and sch["foreign_keys_removed"] == []
+          and sch["foreign_key_meta_changed"] == []
+          and [(e["constraint_old"], e["constraint_new"])
+               for e in sch["foreign_keys_renamed"]]
+              == [("c2_ibfk_1", "c2_ibfk_3")]
+          and len(got["foreign_keys"]) == 1
+          and got["foreign_keys"][0]["present_old"] is True
+          and got["foreign_keys"][0]["present_new"] is True
+          and got["foreign_keys"][0]["constraint"]
+              == "c2_ibfk_3"
+          and got["totals"]["orphans_old"] == 1
+          and got["totals"]["orphans_new"] == 1
+          and got == oracle("", oldp, newp),
+          f"v6 fk rename: {sch} {got['foreign_keys']}")
+    p, _o, _n = run_pair(tmp, old, new, args=["--csv"])
+    rows = csv_rows(p.stdout)
+    check(p.returncode == 1
+          and csv_has(rows, "schema_fk_renamed",
+                      "c2_ibfk_1->c2_ibfk_3", 1, column="pid",
+                      parent_column="id")
+          and not csv_has(rows, "schema_fk_added")
+          and not csv_has(rows, "schema_fk_removed")
+          and csv_has(rows, "total", "identical", 0)
+          and csv_has(rows, "total", "orphans_old", 1)
+          and csv_has(rows, "total", "orphans_new", 1),
+          "v6 fk rename csv")
+    print("ok v6 fk_renamed c2_ibfk_1->c2_ibfk_3 (0 added/"
+          "0 removed, orphans unchanged, JSON+CSV)")
+
+    # rename + ON DELETE change: one meta change, both names
+    new_casc = emit(fk_snap, {b"p": parent, b"c2": fk_spec(
+        [meta("c2_ibfk_3", delete="cascade")])})
+    p, oldp, newp = run_pair(tmp, old, new_casc)
+    got = json.loads(p.stdout)
+    sch = got["schema"]
+    check(p.returncode == 1 and got["identical"] is False
+          and sch["foreign_keys_added"] == []
+          and sch["foreign_keys_removed"] == []
+          and sch["foreign_keys_renamed"] == []
+          and [(e["constraint_old"], e["constraint_new"])
+               for e in sch["foreign_key_meta_changed"]]
+              == [("c2_ibfk_1", "c2_ibfk_3")]
+          and got == oracle("", oldp, newp),
+          f"v6 fk rename+rule: {sch}")
+    p, _o, _n = run_pair(tmp, old, new_casc, args=["--csv"])
+    rows = csv_rows(p.stdout)
+    check(csv_has(rows, "schema_fk_meta_changed",
+                  "c2_ibfk_1->c2_ibfk_3", 1, column="pid")
+          and not csv_has(rows, "schema_fk_added")
+          and not csv_has(rows, "schema_fk_removed")
+          and not csv_has(rows, "schema_fk_renamed"),
+          "v6 fk rename+rule csv")
+    print("ok v6 fk rename+ON DELETE = one meta change "
+          "naming both (JSON+CSV)")
+
+    # two keys same columns old, one new: exactly one removed
+    two_old = emit(fk_snap, {b"p": parent, b"c2": fk_spec(
+        [meta("fk_a"), meta("fk_b")])})
+    one_new = emit(fk_snap, {b"p": parent,
+                             b"c2": fk_spec([meta("fk_a")])})
+    p, oldp, newp = run_pair(tmp, two_old, one_new)
+    got = json.loads(p.stdout)
+    check(p.returncode == 1
+          and [e["constraint"] for e in
+               got["schema"]["foreign_keys_removed"]]
+              == ["fk_b"]
+          and got["schema"]["foreign_keys_added"] == []
+          and got["schema"]["foreign_keys_renamed"] == []
+          and got == oracle("", oldp, newp),
+          f"v6 two-old one-new: {got['schema']}")
+    # two old, one new under a third name: sorted pairing
+    # renames fk_a->fk_c, fk_b is the one removed
+    third_new = emit(fk_snap, {b"p": parent,
+                               b"c2": fk_spec([meta("fk_c")])})
+    p, oldp, newp = run_pair(tmp, two_old, third_new)
+    got = json.loads(p.stdout)
+    check(p.returncode == 1
+          and [(e["constraint_old"], e["constraint_new"])
+               for e in got["schema"]["foreign_keys_renamed"]]
+              == [("fk_a", "fk_c")]
+          and [e["constraint"] for e in
+               got["schema"]["foreign_keys_removed"]]
+              == ["fk_b"]
+          and got["schema"]["foreign_keys_added"] == []
+          and got == oracle("", oldp, newp),
+          f"v6 two-old third-name: {got['schema']}")
+    # rule priority beats sorted name: fk_b (cascade) pairs
+    # with fk_c (cascade), fk_a (no_action) is removed
+    rule_old = emit(fk_snap, {b"p": parent, b"c2": fk_spec(
+        [meta("fk_a"), meta("fk_b", delete="cascade")])})
+    rule_new = emit(fk_snap, {b"p": parent, b"c2": fk_spec(
+        [meta("fk_c", delete="cascade")])})
+    p, oldp, newp = run_pair(tmp, rule_old, rule_new)
+    got = json.loads(p.stdout)
+    check([(e["constraint_old"], e["constraint_new"])
+           for e in got["schema"]["foreign_keys_renamed"]]
+              == [("fk_b", "fk_c")]
+          and [e["constraint"] for e in
+               got["schema"]["foreign_keys_removed"]]
+              == ["fk_a"]
+          and got == oracle("", oldp, newp),
+          f"v6 fk rule-priority pairing: {got['schema']}")
+    # equal names pair first even when rules then differ:
+    # fk_b stays fk_b (meta change), fk_a is removed, and
+    # fk_a does not steal fk_b by matching its old rule
+    eq_old = emit(fk_snap, {b"p": parent, b"c2": fk_spec(
+        [meta("fk_a", delete="cascade"), meta("fk_b")])})
+    eq_new = emit(fk_snap, {b"p": parent, b"c2": fk_spec(
+        [meta("fk_b", delete="cascade")])})
+    p, oldp, newp = run_pair(tmp, eq_old, eq_new)
+    got = json.loads(p.stdout)
+    check(got["schema"]["foreign_keys_renamed"] == []
+          and [(e["constraint_old"], e["constraint_new"])
+               for e in
+               got["schema"]["foreign_key_meta_changed"]]
+              == [("fk_b", "fk_b")]
+          and [e["constraint"] for e in
+               got["schema"]["foreign_keys_removed"]]
+              == ["fk_a"]
+          and got == oracle("", oldp, newp),
+          f"v6 fk equal-name-first: {got['schema']}")
+    # unnamed -> named is a rename with a null old name
+    unnamed_old = emit(fk_snap, {b"p": parent,
+                                 b"c2": fk_spec([meta(None)])})
+    p, oldp, newp = run_pair(tmp, unnamed_old, one_new)
+    got = json.loads(p.stdout)
+    check([(e["constraint_old"], e["constraint_new"])
+           for e in got["schema"]["foreign_keys_renamed"]]
+              == [(None, "fk_a")]
+          and got == oracle("", oldp, newp),
+          f"v6 fk unnamed->named: {got['schema']}")
+    print("ok v6 fk pairing order (equal name, rule, sorted; "
+          "exactly one removed; unnamed->named)")
+
+    # ---- composite FK: the same three checks, JSON+CSV ----
+    comp_parent = ([(b"a", "int notnull"),
+                    (b"b", "int notnull")], [b"a", b"b"], [])
+    comp_cols = [(b"id", "int notnull"), (b"x", "int"),
+                 (b"y", "int")]
+
+    def comp_spec(metas):
+        groups = [{"meta": m,
+                   "pairs": [(b"x", b"p", b"a"),
+                             (b"y", b"p", b"b")]}
+                  for m in metas]
+        return (comp_cols, [b"id"], groups)
+
+    comp_snap = {b"p": [{b"a": N("1"), b"b": N("2")}],
+                 b"c2": [{b"id": N("1"), b"x": N("1"),
+                          b"y": N("2")}]}
+    comp_cases = [
+        ("rename", [meta("c2_ibfk_1")], [meta("c2_ibfk_3")],
+         "composite_foreign_keys_renamed",
+         "schema_composite_fk_renamed",
+         "c2_ibfk_1->c2_ibfk_3"),
+        ("rename+rule", [meta("c2_ibfk_1")],
+         [meta("c2_ibfk_3", delete="cascade")],
+         "composite_foreign_key_meta_changed",
+         "schema_composite_fk_meta_changed",
+         "c2_ibfk_1->c2_ibfk_3"),
+        ("two-old one-new", [meta("fk_a"), meta("fk_b")],
+         [meta("fk_a")],
+         "composite_foreign_keys_removed",
+         "schema_composite_fk_removed", "fk_b"),
+    ]
+    for label, metas_o, metas_n, jkey, section, metric in \
+            comp_cases:
+        lines_o = emit(comp_snap, {b"p": comp_parent,
+                                   b"c2": comp_spec(metas_o)})
+        lines_n = emit(comp_snap, {b"p": comp_parent,
+                                   b"c2": comp_spec(metas_n)})
+        p, oldp, newp = run_pair(tmp, lines_o, lines_n)
+        got = json.loads(p.stdout)
+        sch = got["schema"]
+        check(p.returncode == 1 and got["identical"] is False
+              and len(sch[jkey]) == 1
+              and sch["composite_foreign_keys_added"] == []
+              and (label == "two-old one-new"
+                   or sch["composite_foreign_keys_removed"]
+                   == [])
+              and got == oracle("", oldp, newp),
+              f"v6 composite {label} json: {sch}")
+        if label != "two-old one-new":
+            entry = sch[jkey][0]
+            check((entry["constraint_old"],
+                   entry["constraint_new"])
+                  == ("c2_ibfk_1", "c2_ibfk_3")
+                  and entry["child"]["columns"] == ["x", "y"]
+                  and entry["parent"]["columns"] == ["a", "b"],
+                  f"v6 composite {label} names: {entry}")
+        p, _o, _n = run_pair(tmp, lines_o, lines_n,
+                             args=["--csv"])
+        rows = csv_rows(p.stdout)
+        check(p.returncode == 1
+              and csv_has(rows, section, metric, 1,
+                          column="x+y", parent_column="a+b")
+              and not csv_has(
+                  rows, "schema_composite_fk_added")
+              and csv_has(rows, "total", "identical", 0),
+              f"v6 composite {label} csv parity")
+        print(f"ok v6 composite fk {label}: JSON+CSV equal")
+
+    # ---- 2) index_renamed, analogous ----
+    idx_cols = [(b"id", "int notnull"), (b"v", "varchar(10)")]
+    idx_rows = {b"t": [{b"id": N("1"), b"v": S("x")},
+                       {b"id": N("2"), b"v": S("y")}]}
+    v_hex = b"v".hex()
+
+    def idx_spec(descs):
+        return (idx_cols, [b"id"], [], descs)
+
+    def idx_desc(name, rest=None):
+        name_field = "-" if name is None else name.encode().hex()
+        return f"index:{name_field}:{rest or v_hex}"
+
+    old = emit(idx_rows, {b"t": idx_spec([idx_desc("idx_1")])})
+    new = emit(idx_rows, {b"t": idx_spec([idx_desc("idx_3")])})
+    p, oldp, newp = run_pair(tmp, old, new)
+    got = json.loads(p.stdout)
+    sch = got["schema"]
+    check(p.returncode == 1 and got["identical"] is False
+          and got["identical_modeled"] is False
+          and sch["indexes_added"] == []
+          and sch["indexes_removed"] == []
+          and [(e["old_name"], e["new_name"])
+               for e in sch["indexes_renamed"]]
+              == [("idx_1", "idx_3")]
+          and sch["indexes_renamed"][0]["old_index"]
+              == idx_desc("idx_1")
+          and sch["indexes_renamed"][0]["new_index"]
+              == idx_desc("idx_3")
+          and got == oracle("", oldp, newp),
+          f"v6 index rename: {sch}")
+    p, _o, _n = run_pair(tmp, old, new, args=["--csv"])
+    rows = csv_rows(p.stdout)
+    check(csv_has(rows, "schema_index_renamed",
+                  "idx_1->idx_3", 1)
+          and not csv_has(rows, "schema_index_added")
+          and not csv_has(rows, "schema_index_removed")
+          and csv_has(rows, "total", "identical", 0),
+          "v6 index rename csv")
+    print("ok v6 index_renamed idx_1->idx_3 (identical=false,"
+          " JSON+CSV)")
+    # two old same definition, one new: exactly one removed;
+    # a third name renames the sorted-first, removes the rest
+    two_idx_old = emit(idx_rows, {b"t": idx_spec(
+        [idx_desc("idx_a"), idx_desc("idx_b")])})
+    p, oldp, newp = run_pair(
+        tmp, two_idx_old,
+        emit(idx_rows, {b"t": idx_spec([idx_desc("idx_a")])}))
+    got = json.loads(p.stdout)
+    check([e["index"] for e in got["schema"]["indexes_removed"]]
+              == [idx_desc("idx_b")]
+          and got["schema"]["indexes_renamed"] == []
+          and got == oracle("", oldp, newp),
+          f"v6 index two-old one-new: {got['schema']}")
+    p, oldp, newp = run_pair(
+        tmp, two_idx_old,
+        emit(idx_rows, {b"t": idx_spec([idx_desc("idx_c")])}))
+    got = json.loads(p.stdout)
+    check([(e["old_name"], e["new_name"])
+           for e in got["schema"]["indexes_renamed"]]
+              == [("idx_a", "idx_c")]
+          and [e["index"] for e in
+               got["schema"]["indexes_removed"]]
+              == [idx_desc("idx_b")]
+          and got == oracle("", oldp, newp),
+          f"v6 index two-old third-name: {got['schema']}")
+    # name + definition change is not a rename
+    p, oldp, newp = run_pair(
+        tmp,
+        emit(idx_rows, {b"t": idx_spec(
+            [idx_desc("idx_1", v_hex + "(5)")])}),
+        emit(idx_rows, {b"t": idx_spec(
+            [idx_desc("idx_3", v_hex + "(9)")])}))
+    got = json.loads(p.stdout)
+    check(got["schema"]["indexes_renamed"] == []
+          and len(got["schema"]["indexes_added"]) == 1
+          and len(got["schema"]["indexes_removed"]) == 1
+          and got == oracle("", oldp, newp),
+          f"v6 index name+definition: {got['schema']}")
+    # unnamed -> named rename, null old name
+    p, oldp, newp = run_pair(
+        tmp,
+        emit(idx_rows, {b"t": idx_spec([idx_desc(None)])}),
+        emit(idx_rows, {b"t": idx_spec([idx_desc("idx_3")])}))
+    got = json.loads(p.stdout)
+    check([(e["old_name"], e["new_name"])
+           for e in got["schema"]["indexes_renamed"]]
+              == [(None, "idx_3")]
+          and got == oracle("", oldp, newp),
+          f"v6 index unnamed->named: {got['schema']}")
+    # a renamed UNIQUE still serves as the fallback key
+    uq_cols = [(b"id", "int notnull"), (b"v", "varchar(10)")]
+
+    def uq_spec(name):
+        return (uq_cols, [], [],
+                [f"unique:{name.encode().hex()}:"
+                 f"{b'id'.hex()}"])
+
+    p, oldp, newp = run_pair(
+        tmp, emit(idx_rows, {b"t": uq_spec("uq_1")}),
+        emit(idx_rows, {b"t": uq_spec("uq_2")}))
+    got = json.loads(p.stdout)
+    check(p.returncode == 1
+          and got["tables"][0]["key_source"]
+              == "unique_not_null"
+          and got["totals"]["unchanged"] == 2
+          and [(e["old_name"], e["new_name"])
+               for e in got["schema"]["indexes_renamed"]]
+              == [("uq_1", "uq_2")]
+          and got == oracle("", oldp, newp),
+          f"v6 unique rename fallback: {got}")
+    print("ok v6 index pairing (one removed, definition "
+          "change not a rename, unnamed, unique fallback)")
+    # help states the rename semantics
+    p = run_delta(["--help"], tmp)
+    check(p.returncode == 0
+          and "foreign_keys_renamed" in p.stdout
+          and "indexes_renamed" in p.stdout
+          and "index_renamed" in p.stdout
+          and "present only in the new snapshot" in p.stdout,
+          "v6 help states rename + db-map semantics")
+    print("ok v6 help states fk/index rename + db-map rules")
+
+    # ---- 3) README must not suggest Delta is faster ----
+    with open(os.path.join(HERE, "README.md")) as f:
+        readme = f.read()
+    check("not faster" in readme and "56 s" in readme
+          and "11 s" in readme
+          and "schema detail" in readme
+          and "exact bytes" in readme
+          and "few false changes" in readme
+          and "delta is faster" not in readme.lower(),
+          "v6 README speed honesty")
+    print("ok v6 README: not faster (56 s vs 11 s), strength "
+          "is schema detail / exact bytes / few false changes")
+
+    # ---- 4) overlong-line corruption gate ----
+    g_spec = ([(b"id", "int notnull")], [b"id"], [])
+    big_spec = {b"big": ([(b"id", "int notnull"),
+                          (b"v", "blob")], [b"id"], []),
+                b"g": g_spec}
+
+    def big_lines(g_id=1, nbytes=400000):
+        snap = {b"big": [{b"id": N("1"),
+                          b"v": S(b"A" * nbytes)}],
+                b"g": [{b"id": N(str(g_id))}]}
+        return emit(snap, big_spec)
+
+    lines = big_lines()
+    long_at = [i for i, ln in enumerate(lines)
+               if len(ln) > 600000]
+    check(len(long_at) == 1, "v6 overlong fixture shape")
+    li = long_at[0]
+    # the good table's record follows the overlong line
+    check(lines[li + 1].split("\t")[1] == b"g".hex(),
+          "v6 overlong fixture: good record after long line")
+    # correct receipt: only the affected table is skipped,
+    # the good table after it is compared
+    p, _o, _n = run_pair(tmp, lines, big_lines(g_id=2))
+    got = json.loads(p.stdout)
+    check(p.returncode == 1 and got["complete"] is False
+          and [t["table"] for t in got["skipped_tables"]]
+              == ["big"]
+          and got["skipped_tables"][0]["reason"]
+              == "value_too_large"
+          and got["totals"]["added"] == 1
+          and got["totals"]["deleted"] == 1
+          and got["totals"]["rows_old"] == 2
+          and got["totals"]["rows_new"] == 2,
+          f"v6 overlong correct receipt: {got['totals']}")
+    # hash / row-count accounting: the receipt records count
+    # includes the drained record; wrong counts refuse
+    receipt = lines[-1].split("\t")
+    records_field = [f for f in receipt
+                     if f.startswith("records=")][0]
+    value_lines = [ln for ln in lines
+                   if not ln.startswith("!")]
+    check(int(records_field.split("=")[1])
+          == len(value_lines),
+          "v6 overlong receipt records include drained line")
+    expect_refusal(tmp, reseal(lines, overrides={
+        "records": len(value_lines) + 1}), lines,
+        "overlong receipt record count mismatch")
+    rows_bad = (f"{DB.hex()}.{b'big'.hex()}:1,"
+                f"{DB.hex()}.{b'g'.hex()}:7")
+    expect_refusal(tmp, reseal(lines, overrides={
+        "rows": rows_bad}), lines,
+        "overlong receipt per-table rows mismatch")
+    expect_refusal(tmp, reseal(lines, overrides={
+        "tables": 3}), lines,
+        "overlong receipt table count mismatch")
+    print("ok v6 overlong correct receipt skips only big, "
+          "good table compared; count accounting refuses")
+    # corrupted byte AFTER the former 600000 line cap, a
+    # valid-looking good record after it, original receipt:
+    # must refuse, empty stdout, no sensitive bytes out
+    corrupt = list(lines)
+    ln = corrupt[li]
+    pos = 650000
+    check(pos > 600000 and pos < len(ln),
+          "v6 corruption position past former cap")
+    corrupt[li] = (ln[:pos] + "secret-overlong"
+                   + ln[pos + len("secret-overlong"):])
+    p = expect_refusal(tmp, corrupt, lines,
+                       "overlong corrupted byte past cap, "
+                       "original receipt")
+    check("secret-overlong" not in p.stderr
+          and "AAAA" not in p.stderr,
+          "v6 overlong refusal leaks no sensitive bytes")
+    # a single flipped hex digit past the cap also refuses
+    flip = list(lines)
+    flip[li] = (ln[:pos]
+                + ("0" if ln[pos] != "0" else "1")
+                + ln[pos + 1:])
+    expect_refusal(tmp, flip, lines,
+                   "overlong flipped hex digit past cap")
+    # malformed prefix of an overlong line refuses (bad
+    # kind / table / row, and a head with no tabs at all),
+    # even re-sealed, with no sensitive bytes in the refusal
+    for label, mutate in (
+            ("bad kind", lambda f: f.__setitem__(4, "bogus")),
+            ("bad table", lambda f: f.__setitem__(
+                1, b"ghost".hex())),
+            ("bad row", lambda f: f.__setitem__(3, "x"))):
+        bad = list(lines)
+        fields = bad[li].split("\t")
+        mutate(fields)
+        bad[li] = "\t".join(fields)
+        p = expect_refusal(tmp, reseal(bad), lines,
+                           f"overlong malformed prefix {label}")
+        check("AAAA" not in p.stderr,
+              f"v6 overlong {label} refusal leaks bytes")
+    headless = list(lines)
+    headless[li] = "x" * 650000 + "secret-overlong"
+    p = expect_refusal(tmp, reseal(headless), lines,
+                       "overlong line with no field prefix")
+    check("secret-overlong" not in p.stderr,
+          "v6 headless overlong refusal leaks no bytes")
+    # cancellation: producer cut inside the drained value,
+    # and cut after the good record before the receipt
+    cut_inside = lines[:li] + [lines[li][:700000]]
+    p, _o, _n = run_pair(tmp, cut_inside, lines)
+    check(p.returncode == 2 and p.stdout == "",
+          "v6 overlong cut inside value must refuse")
+    cut_after_good = lines[:-1]
+    p, _o, _n = run_pair(tmp, cut_after_good, lines)
+    check(p.returncode == 2 and p.stdout == "",
+          "v6 overlong cut before receipt must refuse")
+    # full-disk stand-in: a live disk budget the spill
+    # cannot fit under refuses closed, empty stdout
+    p, _o, _n = run_pair(tmp, lines, lines,
+                         args=["--disk-budget", "1"])
+    check(p.returncode == 2 and p.stdout == ""
+          and "disk budget" in p.stderr
+          and "AAAA" not in p.stderr,
+          f"v6 overlong disk budget: {p.stderr[:160]}")
+    print("ok v6 overlong corruption/malformed-prefix/"
+          "cancellation/disk-budget refusals (empty stdout, "
+          "no sensitive bytes)")
+
+    # ---- 5) db-map: old-only, collisions, swaps, FK refs ----
+    t_spec = ([(b"id", "int notnull"), (b"v", "int")],
+              [b"id"], [])
+    rows_a = [{b"id": N("1"), b"v": N("10")}]
+    rows_b = [{b"id": N("1"), b"v": N("20")}]
+    # OLD present only in the new snapshot refuses (CLI and
+    # config), even though the map looks plausible
+    old_a = emit({b"t": rows_a}, {b"t": t_spec}, db=b"a")
+    new_b = emit({b"t": rows_a}, {b"t": t_spec}, db=b"b")
+    p = expect_refusal(tmp, old_a, new_b,
+                       "db-map OLD only in new snapshot",
+                       extra_args=["--db-map", "b=c"])
+    check("only in the new snapshot" in p.stderr,
+          f"v6 db-map only-new message: {p.stderr}")
+    expect_refusal(tmp, old_a, new_b,
+                   "config db OLD only in new snapshot",
+                   config_text="db b=c\n")
+    # cyclic swap A<->B: each old name mapped once
+    swap_old = emit_multi([(b"a", b"t", t_spec, rows_a),
+                           (b"b", b"t", t_spec, rows_b)])
+    swap_new = emit_multi([(b"a", b"t", t_spec, rows_b),
+                           (b"b", b"t", t_spec, rows_a)])
+    p, oldp, newp = run_pair(
+        tmp, swap_old, swap_new,
+        args=["--db-map", "a=b", "--db-map", "b=a"])
+    got = json.loads(p.stdout)
+    check(p.returncode == 0 and got["identical"] is True
+          and got == oracle("", oldp, newp,
+                            db_map={"a": "b", "b": "a"}),
+          f"v6 db-map cyclic swap: {p.stderr} {got['tables']}")
+    # chain A->B, B->C is not transitive and does not merge
+    chain_new = emit_multi([(b"b", b"t", t_spec, rows_a),
+                            (b"c", b"t", t_spec, rows_b)])
+    p, oldp, newp = run_pair(
+        tmp, swap_old, chain_new,
+        args=["--db-map", "a=b", "--db-map", "b=c"])
+    got = json.loads(p.stdout)
+    check(p.returncode == 0 and got["identical"] is True
+          and got == oracle("", oldp, newp,
+                            db_map={"a": "b", "b": "c"}),
+          f"v6 db-map chain: {p.stderr} {got['tables']}")
+    # collisions refuse: two old dbs to one target, and a
+    # target still present unrenamed in the old snapshot
+    expect_refusal(tmp, swap_old, chain_new,
+                   "db-map two old databases to one target",
+                   extra_args=["--db-map", "a=c",
+                               "--db-map", "b=c"])
+    p = expect_refusal(tmp, swap_old, swap_new,
+                       "db-map target unrenamed in old snapshot",
+                       extra_args=["--db-map", "a=b"])
+    check("collision" in p.stderr,
+          f"v6 db-map collision message: {p.stderr}")
+    disjoint_old = emit_multi([(b"a", b"t", t_spec, rows_a),
+                               (b"b", b"u", t_spec, rows_b)])
+    disjoint_new = emit_multi([(b"b", b"t", t_spec, rows_a),
+                               (b"b", b"u", t_spec, rows_b)])
+    p = expect_refusal(
+        tmp, disjoint_old, disjoint_new,
+        "db-map target unrenamed, disjoint tables",
+        extra_args=["--db-map", "a=b"])
+    check("collision" in p.stderr,
+          f"v6 db-map disjoint collision: {p.stderr}")
+    expect_refusal(tmp, swap_old, chain_new,
+                   "config db two old databases to one target",
+                   config_text="db a=c\ndb b=c\n")
+    print("ok v6 db-map old-only refusal, cyclic swap, "
+          "chain, collisions refuse")
+    # FK references follow the mapping (child and parent
+    # databases renamed independently, orphan counted once)
+    fk_child_cols = [(b"id", "int notnull"), (b"pid", "int")]
+
+    def cross_fk_spec(child_db, parent_db):
+        return (fk_child_cols, [b"id"], [{
+            "meta": meta("fk_x"),
+            "pairs": [(b"pid", (parent_db, b"p"), b"id")]}])
+
+    cross_old = emit_multi([
+        (b"b", b"p", parent, [{b"id": N("1")}]),
+        (b"a", b"c", cross_fk_spec(b"a", b"b"),
+         [{b"id": N("1"), b"pid": N("9")}])])
+    cross_new = emit_multi([
+        (b"b2", b"p", parent, [{b"id": N("1")}]),
+        (b"a2", b"c", cross_fk_spec(b"a2", b"b2"),
+         [{b"id": N("1"), b"pid": N("9")}])])
+    p, oldp, newp = run_pair(
+        tmp, cross_old, cross_new,
+        args=["--db-map", "a=a2", "--db-map", "b=b2"])
+    got = json.loads(p.stdout)
+    check(p.returncode == 0 and got["identical"] is True
+          and got["totals"]["orphans_old"] == 1
+          and got["totals"]["orphans_new"] == 1
+          and got["foreign_keys"][0]["child"]["db"] == "a2"
+          and got["foreign_keys"][0]["parent"]["db"] == "b2"
+          and got == oracle("", oldp, newp,
+                            db_map={"a": "a2", "b": "b2"}),
+          f"v6 db-map FK references: {p.stderr} {got}")
+    # cyclic swap with an FK across the swapped databases
+    swap_fk_old = emit_multi([
+        (b"b", b"p", parent, [{b"id": N("1")}]),
+        (b"a", b"c", cross_fk_spec(b"a", b"b"),
+         [{b"id": N("1"), b"pid": N("1")}])])
+    swap_fk_new = emit_multi([
+        (b"a", b"p", parent, [{b"id": N("1")}]),
+        (b"b", b"c", cross_fk_spec(b"b", b"a"),
+         [{b"id": N("1"), b"pid": N("1")}])])
+    p, oldp, newp = run_pair(
+        tmp, swap_fk_old, swap_fk_new,
+        args=["--db-map", "a=b", "--db-map", "b=a"])
+    got = json.loads(p.stdout)
+    check(p.returncode == 0 and got["identical"] is True
+          and got == oracle("", oldp, newp,
+                            db_map={"a": "b", "b": "a"}),
+          f"v6 db-map cyclic FK swap: {p.stderr} {got}")
+    print("ok v6 db-map FK references under mapping "
+          "(cross-db + cyclic swap)")
+
+    # producer side: real Mask DDL with renumbered FK and
+    # index names compares as renames, not add+remove
+    mask = os.path.join(HERE, "..", "blood-mask", "mask")
+    if os.path.exists(mask):
+        def snap_sql(fk_name, idx_name):
+            return (
+                "USE `synthetic`;\n"
+                "CREATE TABLE `p` (`id` int PRIMARY KEY);\n"
+                "CREATE TABLE `c2` (`id` int PRIMARY KEY, "
+                "`pid` int, `v` int, "
+                f"KEY `{idx_name}` (`v`), "
+                f"CONSTRAINT `{fk_name}` FOREIGN KEY (`pid`) "
+                "REFERENCES `p` (`id`));\n"
+                "INSERT INTO `p` VALUES (1);\n"
+                "INSERT INTO `c2` VALUES (1,9,5);\n")
+
+        def mask_snap(sql, label):
+            sqlp = os.path.join(tmp, label + ".sql")
+            with open(sqlp, "w") as f:
+                f.write(sql)
+            proc = subprocess.run(
+                [mask, "--snapshot", sqlp], cwd=tmp,
+                capture_output=True)
+            check(proc.returncode == 0,
+                  f"v6 mask {label}: {proc.stderr!r}")
+            return proc.stdout.decode().splitlines()
+
+        lines_o = mask_snap(snap_sql("c2_ibfk_1", "idx_1"),
+                            "v6-mask-old")
+        lines_n = mask_snap(snap_sql("c2_ibfk_3", "idx_3"),
+                            "v6-mask-new")
+        p, _o, _n = run_pair(tmp, lines_o, lines_n)
+        got = json.loads(p.stdout)
+        sch = got["schema"]
+        check(p.returncode == 1 and got["identical"] is False
+              and [(e["constraint_old"], e["constraint_new"])
+                   for e in sch["foreign_keys_renamed"]]
+                  == [("c2_ibfk_1", "c2_ibfk_3")]
+              and [(e["old_name"], e["new_name"])
+                   for e in sch["indexes_renamed"]]
+                  == [("idx_1", "idx_3")]
+              and sch["foreign_keys_added"] == []
+              and sch["foreign_keys_removed"] == []
+              and sch["indexes_added"] == []
+              and sch["indexes_removed"] == []
+              and got["totals"]["orphans_old"] == 1
+              and got["totals"]["orphans_new"] == 1,
+              f"v6 mask renumbered names: {sch}")
+        print("ok v6 mask DDL renumbered FK+index names "
+              "compare as renames")
+    else:
+        print("skip v6 mask renumber check "
+              "(../blood-mask/mask missing)")
+
+
 def mask_integration(tmp):
     mask = os.path.join(HERE, "..", "blood-mask", "mask")
     if not os.path.exists(mask):
@@ -2431,7 +3819,9 @@ def mask_integration(tmp):
     check(p.returncode == 1 and got["totals"] == {
         "added": 1, "deleted": 0, "changed": 3, "unchanged": 1,
         "rows_old": 4, "rows_new": 5, "orphans_old": 1,
-        "orphans_new": 0}, f"mask integration: {got['totals']}")
+        "orphans_new": 0, "skipped_tables": 0,
+        "skipped_items": 0},
+        f"mask integration: {got['totals']}")
     empty_t = [x for x in got["tables"]
                if x["table"] == "empty_t"][0]
     check(empty_t["present_old"] and empty_t["present_new"]
@@ -2888,6 +4278,245 @@ def mask_v4_cases(tmp):
           f"peak={peak} estimate={estimate}")
 
 
+def mask_v5_cases(tmp):
+    # Duet seq882 producer side + Dots seq892: snapshot skip
+    # for view/trigger/utf8mb3/latin1/partitions (good table
+    # counted, exit 1, item named), ignored counter/
+    # collation, duplicate named FK DDL, composite FK CSV.
+    mask = os.path.join(HERE, "..", "blood-mask", "mask")
+    if not os.path.exists(mask):
+        print("skip mask v5 cases (../blood-mask/mask missing)")
+        return
+
+    def snap(sql, label):
+        sqlp = os.path.join(tmp, "mv5.sql")
+        mode = "wb" if isinstance(sql, bytes) else "w"
+        with open(sqlp, mode) as f:
+            f.write(sql)
+        p = subprocess.run([mask, "--snapshot", sqlp],
+                           capture_output=True, cwd=tmp)
+        out = p.stdout.decode(errors="replace")
+        err = p.stderr.decode(errors="replace")
+        for secret in SECRETS:
+            assert secret not in out, f"{label}: leak stdout"
+            assert secret not in err, f"{label}: leak stderr"
+        check(p.returncode == 0,
+              f"{label}: mask exit {p.returncode}: {err}")
+        return out
+
+    def compare(old_sql, new_sql, label, want_exit=1,
+                delta_args=()):
+        op = os.path.join(tmp, "mv5-old.snap")
+        np_ = os.path.join(tmp, "mv5-new.snap")
+        with open(op, "w") as f:
+            f.write(snap(old_sql, label + " old"))
+        with open(np_, "w") as f:
+            f.write(snap(new_sql, label + " new"))
+        p = run_delta(list(delta_args) + [op, np_], tmp)
+        got = json.loads(p.stdout) \
+            if p.stdout and "--csv" not in delta_args else {}
+        check(p.returncode == want_exit,
+              f"{label}: exit {p.returncode} {p.stderr} {got}")
+        if got:
+            check(got == oracle("", op, np_),
+                  f"{label} oracle")
+        print(f"ok mask v5: {label}")
+        return got, p
+
+    good = ("USE `shop`;\n"
+            "CREATE TABLE `g` (`id` int PRIMARY KEY, "
+            "`m` varchar(20));\n"
+            "INSERT INTO `g` VALUES (1,'a'),(2,'b');\n")
+    odd = [
+        ("view plain",
+         "CREATE VIEW `v` AS SELECT `id` FROM `g`;\n",
+         ("item", "v", "view")),
+        ("view mysqldump cond",
+         "/*!50001 CREATE ALGORITHM=UNDEFINED */\n"
+         "/*!50013 DEFINER=`root`@`localhost` "
+         "SQL SECURITY DEFINER */\n"
+         "/*!50001 VIEW `v` AS select `g`.`id` AS `id` "
+         "from `g` */;\n",
+         ("item", "v", "view")),
+        ("trigger plain",
+         "CREATE TRIGGER `trg` AFTER INSERT ON `g` "
+         "FOR EACH ROW SET @x = NEW.id;\n",
+         ("item", "trg", "trigger")),
+        ("trigger delimiter+definer",
+         "DROP TRIGGER IF EXISTS `trg`;\n"
+         "DELIMITER ;;\n"
+         "CREATE DEFINER=`root`@`localhost` TRIGGER `trg` "
+         "AFTER INSERT ON `g` FOR EACH ROW BEGIN "
+         "SET @x = NEW.id; SET @y = 1; END ;;\n"
+         "DELIMITER ;\n",
+         ("item", "trg", "trigger")),
+        ("utf8mb3 table",
+         "CREATE TABLE `t3` (`id` int PRIMARY KEY, "
+         "`m` varchar(20)) DEFAULT CHARSET=utf8mb3;\n"
+         "INSERT INTO `t3` VALUES (1,'x');\n",
+         ("table", "t3", "unsupported_charset")),
+        ("latin1 table",
+         "CREATE TABLE `tl` (`id` int PRIMARY KEY, "
+         "`m` varchar(20)) DEFAULT CHARSET=latin1;\n"
+         "INSERT INTO `tl` VALUES (1,'x');\n",
+         ("table", "tl", "unsupported_charset")),
+        ("latin1 column collation",
+         "CREATE TABLE `tl` (`id` int PRIMARY KEY, "
+         "`m` varchar(20) COLLATE latin1_swedish_ci);\n"
+         "INSERT INTO `tl` VALUES (1,'x');\n",
+         ("table", "tl", "unsupported_charset")),
+        ("partition plain",
+         "CREATE TABLE `tp` (`id` int PRIMARY KEY, "
+         "`m` varchar(20)) PARTITION BY HASH(`id`) "
+         "PARTITIONS 4;\n"
+         "INSERT INTO `tp` VALUES (1,'x');\n",
+         ("presence", "tp", "partitioning")),
+        ("partition mysqldump cond",
+         "CREATE TABLE `tp` (`id` int PRIMARY KEY, "
+         "`d` date) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4\n"
+         "/*!50100 PARTITION BY RANGE (YEAR(`d`))\n"
+         "(PARTITION p0 VALUES LESS THAN (2020),\n"
+         " PARTITION p1 VALUES LESS THAN MAXVALUE) */;\n"
+         "INSERT INTO `tp` VALUES (1,'2021-01-01');\n",
+         ("presence", "tp", "partitioning")),
+    ]
+    for label, extra, (kind, name, reason) in odd:
+        got, _p = compare(good, good + extra, label)
+        check(got["complete"] is False
+              and got["identical"] is False
+              and got["totals"]["unchanged"] == 2,
+              f"{label}: good table counted, incomplete")
+        if kind == "item":
+            check(got["skipped_items"] == [{
+                "db": "shop", "name": name, "reason": reason,
+                "present_old": False, "present_new": True}],
+                f"{label}: named skipped item")
+        elif kind == "table":
+            check(any(t["table"] == name
+                      and t["reason"] == reason
+                      for t in got["skipped_tables"]),
+                  f"{label}: named skipped table")
+        else:
+            tbl = [t for t in got["tables"]
+                   if t["table"] == name][0]
+            check(reason in tbl["unmodeled_new"],
+                  f"{label}: partitioning presence named")
+
+    # latin1 byte value in a skipped table: bytes recorded,
+    # table skipped, no crash on non-UTF8 literal
+    latin1_bytes = (good + "CREATE TABLE `tl` "
+                    "(`id` int PRIMARY KEY, `m` varchar(20)) "
+                    "DEFAULT CHARSET=latin1;\n"
+                    "INSERT INTO `tl` VALUES (1,'caf\xe9');\n"
+                    ).encode("latin-1")
+    got, _p = compare(good, latin1_bytes, "latin1 byte value")
+    check(any(t["table"] == "tl" for t in got["skipped_tables"])
+          and got["totals"]["unchanged"] == 2,
+          "latin1 byte value skipped+named")
+
+    # mask/values modes still refuse view + latin1
+    for label, sql in (("view", good + odd[0][1]),
+                       ("latin1", good + odd[5][1])):
+        sqlp = os.path.join(tmp, "mv5.sql")
+        with open(sqlp, "w") as f:
+            f.write(sql)
+        p = subprocess.run([mask, "--values", sqlp],
+                           capture_output=True, text=True,
+                           cwd=tmp)
+        check(p.returncode == 2 and p.stdout == "",
+              f"values mode still refuses {label}")
+    print("ok mask v5: values mode still refuses view/latin1")
+
+    # AUTO_INCREMENT counter + table default collation on an
+    # int-only table: identical, named ignored
+    ai = lambda n, coll: (
+        "USE `shop`;\n"
+        "CREATE TABLE `t` (`id` int PRIMARY KEY "
+        "AUTO_INCREMENT, `v` int) ENGINE=InnoDB "
+        f"AUTO_INCREMENT={n} DEFAULT CHARSET=utf8mb4 "
+        f"COLLATE={coll};\n"
+        "INSERT INTO `t` VALUES (1,7);\n")
+    got, _p = compare(ai(100, "utf8mb4_bin"),
+                      ai(200, "utf8mb4_general_ci"),
+                      "ignored counter/collation", want_exit=0)
+    check(got["identical"] is True
+          and got["schema_ignored"] == IGNORED,
+          "ignored counter/collation named, identical")
+
+    # duplicate named FK constraints, server-shaped DDL
+    dup = lambda extra: (
+        "USE `shop`;\n"
+        "CREATE TABLE `p` (`id` int PRIMARY KEY);\n"
+        "CREATE TABLE `t` (`id` int PRIMARY KEY, `pid` int,\n"
+        "  CONSTRAINT `fk_a` FOREIGN KEY (`pid`) "
+        "REFERENCES `p` (`id`)"
+        + extra + ");\n"
+        "INSERT INTO `p` VALUES (1);\n"
+        "INSERT INTO `t` VALUES (1,9);\n")
+    both_fk = (",\n  CONSTRAINT `fk_b` FOREIGN KEY (`pid`) "
+               "REFERENCES `p` (`id`) ON DELETE CASCADE")
+    got, _p = compare(dup(both_fk), dup(both_fk),
+                      "duplicate named FK DDL identical",
+                      want_exit=0)
+    check([f["constraint"] for f in got["foreign_keys"]]
+          == ["fk_a", "fk_b"]
+          and got["totals"]["orphans_old"] == 2,
+          "duplicate named FKs both listed, orphans per "
+          "constraint")
+    got, _p = compare(dup(both_fk), dup(""),
+                      "duplicate named FK drop fk_b")
+    check([e["constraint"] for e in
+           got["schema"]["foreign_keys_removed"]] == ["fk_b"],
+          "fk_b removal named")
+
+    # composite FK ON DELETE change: JSON + CSV parity
+    comp = lambda action: (
+        "USE `shop`;\n"
+        "CREATE TABLE `p` (`a` int, `b` int, "
+        "PRIMARY KEY (`a`,`b`));\n"
+        "CREATE TABLE `t` (`id` int PRIMARY KEY, `x` int, "
+        "`y` int, CONSTRAINT `fk_c` FOREIGN KEY (`x`,`y`) "
+        f"REFERENCES `p` (`a`,`b`) ON DELETE {action});\n"
+        "INSERT INTO `p` VALUES (1,2);\n"
+        "INSERT INTO `t` VALUES (1,1,2);\n")
+    got, _p = compare(comp("RESTRICT"), comp("CASCADE"),
+                      "composite FK ON DELETE change")
+    check(len(got["schema"]
+              ["composite_foreign_key_meta_changed"]) == 1
+          and got["schema"]
+              ["composite_foreign_key_meta_changed"][0]
+              ["constraint"] == "fk_c",
+          "composite FK meta change named in JSON")
+    _got, p = compare(comp("RESTRICT"), comp("CASCADE"),
+                      "composite FK ON DELETE change csv",
+                      delta_args=("--csv",))
+    rows = list(csv.DictReader(io.StringIO(p.stdout)))
+    check(any(r["section"]
+              == "schema_composite_fk_meta_changed"
+              and r["metric"] == "fk_c"
+              and r["column"] == "x+y"
+              and r["parent_column"] == "a+b"
+              and r["value"] == "1" for r in rows),
+          "composite FK meta change named in CSV")
+
+    # 310,000-byte value through Mask: snapshot line drains
+    # in Delta, table skipped, good table counted
+    big = lambda fill: (
+        "USE `shop`;\n"
+        "CREATE TABLE `g` (`id` int PRIMARY KEY);\n"
+        "CREATE TABLE `big` (`id` int PRIMARY KEY, "
+        "`v` longblob);\n"
+        "INSERT INTO `g` VALUES (1);\n"
+        f"INSERT INTO `big` VALUES (1,'{fill * 310000}');\n")
+    got, _p = compare(big("A"), big("B"),
+                      "310k value via mask")
+    check(got["skipped_tables"][0]["reason"]
+          == "value_too_large"
+          and got["identical_modeled"] is False
+          and got["totals"]["unchanged"] == 1,
+          "310k value skipped, good counted, modelled false")
+
+
 def sqlite_crosscheck(oldp, newp, got):
     con = sqlite3.connect(":memory:")
     for label, path in (("old", oldp), ("new", newp)):
@@ -2989,7 +4618,8 @@ def stress():
                 "unchanged": n_users + n_events - 7750 - 15500,
                 "rows_old": n_users + n_events,
                 "rows_new": n_users + n_events,
-                "orphans_old": 15, "orphans_new": 0}
+                "orphans_old": 15, "orphans_new": 0,
+                "skipped_tables": 0, "skipped_items": 0}
         check(rc == 1, f"stress exit {rc}")
         check(got["totals"] == want,
               f"stress totals {got['totals']} != {want}")

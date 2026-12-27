@@ -1,6 +1,6 @@
 namespace delta
 
-// blood-delta v4 (Blood 0.0.22): bounded-memory semantic
+// blood-delta v6 (Blood 0.0.22): bounded-memory semantic
 // comparison of two database snapshots.
 //
 // Inputs are two blood-mask `--snapshot` streams (v4; legacy
@@ -9,6 +9,7 @@ namespace delta
 //   !blood-delta-stream 4 blood-mask 9
 //   !schema db table cols pk fks indexes extras (per CREATE)
 //   !drop db table                    (empty table dropped)
+//   !skip db name view|trigger        (named, not compared)
 //   db table column row kind value    (values, hex fields)
 //   !receipt 4 parser=.. input_sha256=.. stream_sha256=..
 //            records=N tables=T rows=db.table:N,...
@@ -23,11 +24,21 @@ namespace delta
 // PRESENCE (extras: engine modelled; check_constraints,
 // generated_columns, column_comments, on_update,
 // table_options, table_comment, partitioning presence-only).
-// Presence, a skipped table/FK, or a legacy v3 stream makes
-// complete=false (full_schema_unknown=true for unmodeled /
-// unknown schema), identical=false, exit 1, even when
-// identical_modeled=true; --strict refuses instead. A
-// CHECK-only change is never an unqualified identical.
+// Presence, a skipped table/FK/item, or a legacy v3 stream
+// makes complete=false (full_schema_unknown=true for
+// unmodeled / unknown schema), identical=false, exit 1;
+// --strict refuses instead. A CHECK-only change is never an
+// unqualified identical. identical_modeled is the modelled
+// verdict only when every table was actually compared: a
+// skipped table/item makes it false (not proven identical),
+// even if the receipt row counts happen to match; when the
+// receipt counts differ the skipped entry says the rows
+// provably differ. Views/triggers arrive as !skip lines and
+// a utf8mb3/latin1 table carries the unsupported_charset
+// extras token and is skipped: named, complete=false, the
+// good tables still counted. The AUTO_INCREMENT counter and
+// a table default collation with no text columns are ignored
+// by choice and named in every report (schema_ignored).
 // Column order, engine, and FK constraint name/actions are
 // modelled. Keys: config override, else PK, else UNIQUE NOT
 // NULL fallback, else empty/one-sided counted by receipt, or
@@ -396,8 +407,24 @@ struct Fk {
     schema_old: bool, schema_new: bool, from_config: bool,
     // v4: constraint name/actions meta (modelled), and a
     // skipped flag when orphan counting is not meaningful
-    // (skipped child/parent table, DEFAULT/missing FK value)
-    meta_old: str, meta_new: str, skipped: bool
+    // (skipped child/parent table, DEFAULT/missing FK value).
+    // v5: FK identity is endpoint + constraint name, so two
+    // named constraints over identical endpoint columns are
+    // two FKs (a server dump spells both names). name is the
+    // decoded constraint name; name_known=false for a legacy
+    // stream or a config FK (name unknown, matches by
+    // endpoint); a known empty name is an unnamed constraint.
+    // Duplicate unnamed constraints over one endpoint refuse
+    // as a schema duplicate (declared unsupported: name them).
+    // v6: name_old/name_new keep each side's name so a server
+    // renumbering (c2_ibfk_1 -> c2_ibfk_3, same endpoints and
+    // rules) pairs as one fk_renamed entry, not a lost plus a
+    // gained relation; name is the new side's name when the
+    // FK is present there, else the old side's.
+    meta_old: str, meta_new: str, skipped: bool,
+    name: Vec<u8>, name_known: bool,
+    name_old: Vec<u8>, name_new: Vec<u8>,
+    name_known_old: bool, name_known_new: bool
 }
 
 // Composite FK: schema-diff descriptor only; orphan checking
@@ -406,7 +433,18 @@ struct CompFk {
     child_table: u64, child_cols: Vec<Vec<u8>>,
     parent_table: u64, parent_cols: Vec<Vec<u8>>,
     schema_old: bool, schema_new: bool,
-    meta_old: str, meta_new: str
+    meta_old: str, meta_new: str,
+    name: Vec<u8>, name_known: bool,
+    name_old: Vec<u8>, name_new: Vec<u8>,
+    name_known_old: bool, name_known_new: bool
+}
+
+// A named non-table object the snapshot producer could not
+// model (view, trigger): present in the stream as a !skip
+// line, reported by name, complete=false, never identical.
+struct SkippedItem {
+    db: Vec<u8>, name: Vec<u8>, reason: str,
+    present_old: bool, present_new: bool
 }
 
 // One old-side database rename: --db-map OLD=NEW / config
@@ -417,7 +455,8 @@ struct DbMap { old: Vec<u8>, new: Vec<u8> }
 
 struct Ctx {
     tables: Vec<Table>, cols: Vec<Col>, fks: Vec<Fk>,
-    comp_fks: Vec<CompFk>,
+    comp_fks: Vec<CompFk>, skipped_items: Vec<SkippedItem>,
+    db_seen_old: Vec<Vec<u8>>, db_seen_new: Vec<Vec<u8>>,
     err: bool, err_msg: str,
     work: str, counter: u64, chunk_rows: u64,
     disk_budget: u64, disk_estimate: u64,
@@ -580,6 +619,20 @@ fn normalize_desc(desc: str) -> str {
 // would collapse distinct databases together).
 fn map_db_name(mut ctx: Ctx, is_new: bool, db: [u8])
         -> (bool, Vec<u8>) {
+    // record the pre-map database name: a --db-map OLD that
+    // exists in neither snapshot is a typo, not a no-op
+    let seen_list = if is_new { ctx.db_seen_new.clone() }
+                    else { ctx.db_seen_old.clone() }
+    let already_seen = false
+    for i in 0..seen_list.len() {
+        if bytes_eq(seen_list[i], db) { already_seen = true }
+    }
+    if !already_seen {
+        let rec: Vec<u8> = []
+        for i in 0..db.len() { rec.push(db[i]) }
+        if is_new { ctx.db_seen_new.push(rec) }
+        else { ctx.db_seen_old.push(rec) }
+    }
     let out: Vec<u8> = []
     if ctx.db_canon.len() > 0 {
         let seen = if is_new { ctx.canon_new.clone() }
@@ -611,6 +664,82 @@ fn map_db_name(mut ctx: Ctx, is_new: bool, db: [u8])
     }
     for i in 0..db.len() { out.push(db[i]) }
     (true, out)
+}
+
+// A --db-map / config db OLD=NEW renames the OLD snapshot
+// only, so OLD must be present in the old snapshot: naming
+// a database present only in the new snapshot (or in
+// neither) is unused/misleading and refuses (exit 2), like
+// a config key/FK naming a table in neither schema.
+// Renaming is not merging: two old databases renamed to one
+// NEW, or a NEW that is still present unrenamed in the old
+// snapshot, would collapse distinct databases and refuses.
+// A NEW that is itself renamed away (a swap A<->B, or a
+// chain A->B, B->C) is fine: each old name is mapped once,
+// by its original spelling, never transitively.
+fn validate_db_maps(mut ctx: Ctx) -> bool {
+    for a in 0..ctx.db_maps.len() {
+        for b in a + 1..ctx.db_maps.len() {
+            if bytes_eq(ctx.db_maps[a].new,
+                        ctx.db_maps[b].new) {
+                let msg = "error: db map collision: two old databases renamed to "
+                msg.push(name_str(ctx.db_maps[a].new))
+                msg.push(" (closed; renaming is not merging)")
+                return refuse(mut ctx, msg)
+            }
+        }
+    }
+    for m in 0..ctx.db_maps.len() {
+        let in_old = false
+        for i in 0..ctx.db_seen_old.len() {
+            if bytes_eq(ctx.db_seen_old[i], ctx.db_maps[m].old) {
+                in_old = true
+            }
+        }
+        if !in_old {
+            let in_new = false
+            for i in 0..ctx.db_seen_new.len() {
+                if bytes_eq(ctx.db_seen_new[i],
+                            ctx.db_maps[m].old) {
+                    in_new = true
+                }
+            }
+            let msg = "error: db map names a database "
+            if in_new {
+                msg.push("present only in the new snapshot: ")
+            } else {
+                msg.push("in neither snapshot: ")
+            }
+            msg.push(name_str(ctx.db_maps[m].old))
+            msg.push(" (closed; --db-map renames the old snapshot only, wrong --db-map/stream pairing)")
+            return refuse(mut ctx, msg)
+        }
+        // target still present in the old snapshot and not
+        // itself renamed away: the rename would merge into it
+        let target_in_old = false
+        for i in 0..ctx.db_seen_old.len() {
+            if bytes_eq(ctx.db_seen_old[i],
+                        ctx.db_maps[m].new) {
+                target_in_old = true
+            }
+        }
+        if target_in_old {
+            let renamed_away = false
+            for k in 0..ctx.db_maps.len() {
+                if bytes_eq(ctx.db_maps[k].old,
+                            ctx.db_maps[m].new) {
+                    renamed_away = true
+                }
+            }
+            if !renamed_away {
+                let msg = "error: db map collision: target database already present in the old snapshot and not renamed away: "
+                msg.push(name_str(ctx.db_maps[m].new))
+                msg.push(" (closed; renaming is not merging)")
+                return refuse(mut ctx, msg)
+            }
+        }
+    }
+    true
 }
 
 fn unique_path(mut ctx: Ctx) -> str {
@@ -1299,7 +1428,9 @@ fn parse_config(mut ctx: Ctx, data: [u8]) -> bool {
             nonnull_old: 0, nonnull_new: 0,
             schema_old: false, schema_new: false,
             from_config: true, meta_old: "", meta_new: "",
-            skipped: false
+            skipped: false, name: [], name_known: false,
+            name_old: [], name_new: [],
+            name_known_old: false, name_known_new: false
         })
     }
     true
@@ -1413,9 +1544,13 @@ fn clear_table_schema(mut ctx: Ctx, ti: u64, is_new: bool) {
             if is_new {
                 ctx.fks[f].schema_new = false
                 ctx.fks[f].meta_new = ""
+                ctx.fks[f].name_new.clear()
+                ctx.fks[f].name_known_new = false
             } else {
                 ctx.fks[f].schema_old = false
                 ctx.fks[f].meta_old = ""
+                ctx.fks[f].name_old.clear()
+                ctx.fks[f].name_known_old = false
             }
         }
     }
@@ -1424,9 +1559,13 @@ fn clear_table_schema(mut ctx: Ctx, ti: u64, is_new: bool) {
             if is_new {
                 ctx.comp_fks[f].schema_new = false
                 ctx.comp_fks[f].meta_new = ""
+                ctx.comp_fks[f].name_new.clear()
+                ctx.comp_fks[f].name_known_new = false
             } else {
                 ctx.comp_fks[f].schema_old = false
                 ctx.comp_fks[f].meta_old = ""
+                ctx.comp_fks[f].name_old.clear()
+                ctx.comp_fks[f].name_known_old = false
             }
         }
     }
@@ -1463,7 +1602,301 @@ fn unmodeled_token_ok(tok: str) -> bool {
     tok == "check_constraints" || tok == "generated_columns"
         || tok == "column_comments" || tok == "on_update"
         || tok == "table_options" || tok == "table_comment"
-        || tok == "partitioning"
+        || tok == "partitioning" || tok == "unsupported_charset"
+}
+
+// Constraint name from FK meta "name_hex|del|upd|match"
+// ("-" = unnamed). Returns (known, decoded name bytes);
+// known=false when the group carried no meta at all.
+fn fk_constraint_name(meta: str) -> (bool, Vec<u8>) {
+    let empty: Vec<u8> = []
+    if meta == "" { return (false, empty) }
+    let b = std.bytes.of_str(meta)
+    let bar: u64 = 0
+    while bar < b.len() && b[bar] != 124 { bar += 1 }
+    if bar == 1 && b[0] == 45 { return (true, empty) }
+    let (ok, name) = decode_name(b[0..bar])
+    if !ok { return (false, empty) }
+    (true, name)
+}
+
+// Rule part of FK meta: "name_hex|del|upd|match" -> the
+// "del|upd|match" suffix ("" when meta is absent/unknown).
+fn fk_meta_suffix(meta: str) -> str {
+    let b = std.bytes.of_str(meta)
+    let bar: u64 = 0
+    while bar < b.len() && b[bar] != 124 { bar += 1 }
+    if bar >= b.len() { return "" }
+    name_str(b[bar + 1..b.len()])
+}
+
+// A paired FK whose name alone changed (same endpoints,
+// same ON DELETE / ON UPDATE / match rules): one
+// fk_renamed entry, schemas differ (never identical), but
+// the relation is not lost -- orphan counts are counted
+// once, for the paired constraint.
+fn fk_is_renamed(ctx: Ctx, f: u64) -> bool {
+    ctx.fks[f].schema_old && ctx.fks[f].schema_new
+        && ctx.fks[f].name_known_old
+        && ctx.fks[f].name_known_new
+        && !bytes_eq(ctx.fks[f].name_old, ctx.fks[f].name_new)
+        && ctx.fks[f].meta_old != ""
+        && ctx.fks[f].meta_new != ""
+        && fk_meta_suffix(ctx.fks[f].meta_old.clone())
+            == fk_meta_suffix(ctx.fks[f].meta_new.clone())
+}
+
+// A paired FK whose rules changed (with or without a name
+// change): one meta-changed entry naming both constraints,
+// never an added plus a removed constraint.
+fn fk_meta_changed(ctx: Ctx, f: u64) -> bool {
+    ctx.fks[f].schema_old && ctx.fks[f].schema_new
+        && ctx.fks[f].meta_old != ""
+        && ctx.fks[f].meta_new != ""
+        && fk_meta_suffix(ctx.fks[f].meta_old.clone())
+            != fk_meta_suffix(ctx.fks[f].meta_new.clone())
+}
+
+fn comp_fk_is_renamed(ctx: Ctx, f: u64) -> bool {
+    ctx.comp_fks[f].schema_old && ctx.comp_fks[f].schema_new
+        && ctx.comp_fks[f].name_known_old
+        && ctx.comp_fks[f].name_known_new
+        && !bytes_eq(ctx.comp_fks[f].name_old,
+                     ctx.comp_fks[f].name_new)
+        && ctx.comp_fks[f].meta_old != ""
+        && ctx.comp_fks[f].meta_new != ""
+        && fk_meta_suffix(ctx.comp_fks[f].meta_old.clone())
+            == fk_meta_suffix(ctx.comp_fks[f].meta_new.clone())
+}
+
+fn comp_fk_meta_changed(ctx: Ctx, f: u64) -> bool {
+    ctx.comp_fks[f].schema_old && ctx.comp_fks[f].schema_new
+        && ctx.comp_fks[f].meta_old != ""
+        && ctx.comp_fks[f].meta_new != ""
+        && fk_meta_suffix(ctx.comp_fks[f].meta_old.clone())
+            != fk_meta_suffix(ctx.comp_fks[f].meta_new.clone())
+}
+
+// Pair old-only with new-only FK constraints that share an
+// endpoint (child table/columns, parent table/columns), so
+// a server renumbering a constraint name does not read as
+// a dropped plus a created relation. Two-step match inside
+// each endpoint group: equal names pair first; leftovers
+// pair by equal ON DELETE / ON UPDATE rule, then sorted
+// name; any still-unpaired leftovers pair by sorted name
+// (a rule change under a new name is one meta change).
+// Only constraints left unpaired after that are added /
+// removed. An unknown name (legacy stream / config FK)
+// already matched by endpoint at ingest and is not paired
+// here. Runs after both ingests, before orphan counting,
+// so a renamed constraint counts orphans once.
+fn pair_fk_renames(mut ctx: Ctx) -> bool {
+    let paired: Vec<bool> = []
+    let absorbed: Vec<bool> = []
+    for _i in 0..ctx.fks.len() {
+        paired.push(false)
+        absorbed.push(false)
+    }
+    let olds: Vec<u64> = []
+    let news: Vec<u64> = []
+    for f in 0..ctx.fks.len() {
+        if ctx.fks[f].schema_old && !ctx.fks[f].schema_new
+            && ctx.fks[f].name_known_old {
+            olds.push(f)
+        }
+        if !ctx.fks[f].schema_old && ctx.fks[f].schema_new
+            && ctx.fks[f].name_known_new {
+            news.push(f)
+        }
+    }
+    olds.sort_by(|a, b| {
+        let c = cmp_bytes(ctx.fks[a].name_old,
+                          ctx.fks[b].name_old)
+        if c < 0 { std.Ordering.Less }
+        else if c > 0 { std.Ordering.Greater }
+        else if a < b { std.Ordering.Less }
+        else if a > b { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    for phase in 0..3 {
+        for oi in 0..olds.len() {
+            let o = olds[oi]
+            if paired[o] { continue }
+            let best: u64 = 0
+            let have_best = false
+            for ni in 0..news.len() {
+                let n = news[ni]
+                if paired[n] { continue }
+                if ctx.fks[o].child_table
+                        != ctx.fks[n].child_table
+                    || ctx.fks[o].parent_table
+                        != ctx.fks[n].parent_table
+                    || !bytes_eq(ctx.fks[o].child_col,
+                                 ctx.fks[n].child_col)
+                    || !bytes_eq(ctx.fks[o].parent_col,
+                                 ctx.fks[n].parent_col) {
+                    continue
+                }
+                let ok_phase = if phase == 0 {
+                    bytes_eq(ctx.fks[o].name_old,
+                             ctx.fks[n].name_new)
+                } else if phase == 1 {
+                    ctx.fks[o].meta_old != ""
+                        && ctx.fks[n].meta_new != ""
+                        && fk_meta_suffix(
+                               ctx.fks[o].meta_old.clone())
+                            == fk_meta_suffix(
+                                   ctx.fks[n].meta_new.clone())
+                } else { true }
+                if !ok_phase { continue }
+                if !have_best
+                    || cmp_bytes(ctx.fks[n].name_new,
+                                 ctx.fks[best].name_new) < 0 {
+                    best = n
+                    have_best = true
+                }
+            }
+            if have_best {
+                paired[o] = true
+                paired[best] = true
+                absorbed[best] = true
+                ctx.fks[o].schema_new = true
+                ctx.fks[o].meta_new =
+                    ctx.fks[best].meta_new.clone()
+                ctx.fks[o].name_new =
+                    ctx.fks[best].name_new.clone()
+                ctx.fks[o].name_known_new =
+                    ctx.fks[best].name_known_new
+                ctx.fks[o].name = ctx.fks[best].name_new.clone()
+                ctx.fks[o].name_known =
+                    ctx.fks[best].name_known_new
+                ctx.fks[o].from_config =
+                    ctx.fks[o].from_config
+                        || ctx.fks[best].from_config
+                ctx.fks[o].skipped = ctx.fks[o].skipped
+                    || ctx.fks[best].skipped
+            }
+        }
+    }
+    let any_absorbed = false
+    for f in 0..absorbed.len() {
+        if absorbed[f] { any_absorbed = true }
+    }
+    if any_absorbed {
+        let kept: Vec<Fk> = []
+        for f in 0..ctx.fks.len() {
+            if !absorbed[f] { kept.push(ctx.fks[f].clone()) }
+        }
+        ctx.fks = kept
+    }
+    true
+}
+
+// Composite FKs pair the same way, grouped by child
+// columns, parent table, and parent columns.
+fn pair_comp_fk_renames(mut ctx: Ctx) -> bool {
+    let paired: Vec<bool> = []
+    let absorbed: Vec<bool> = []
+    for _i in 0..ctx.comp_fks.len() {
+        paired.push(false)
+        absorbed.push(false)
+    }
+    let olds: Vec<u64> = []
+    let news: Vec<u64> = []
+    for f in 0..ctx.comp_fks.len() {
+        if ctx.comp_fks[f].schema_old
+            && !ctx.comp_fks[f].schema_new
+            && ctx.comp_fks[f].name_known_old {
+            olds.push(f)
+        }
+        if !ctx.comp_fks[f].schema_old
+            && ctx.comp_fks[f].schema_new
+            && ctx.comp_fks[f].name_known_new {
+            news.push(f)
+        }
+    }
+    olds.sort_by(|a, b| {
+        let c = cmp_bytes(ctx.comp_fks[a].name_old,
+                          ctx.comp_fks[b].name_old)
+        if c < 0 { std.Ordering.Less }
+        else if c > 0 { std.Ordering.Greater }
+        else if a < b { std.Ordering.Less }
+        else if a > b { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    for phase in 0..3 {
+        for oi in 0..olds.len() {
+            let o = olds[oi]
+            if paired[o] { continue }
+            let best: u64 = 0
+            let have_best = false
+            for ni in 0..news.len() {
+                let n = news[ni]
+                if paired[n] { continue }
+                if ctx.comp_fks[o].child_table
+                        != ctx.comp_fks[n].child_table
+                    || ctx.comp_fks[o].parent_table
+                        != ctx.comp_fks[n].parent_table
+                    || cmp_name_lists(
+                           ctx.comp_fks[o].child_cols,
+                           ctx.comp_fks[n].child_cols) != 0
+                    || cmp_name_lists(
+                           ctx.comp_fks[o].parent_cols,
+                           ctx.comp_fks[n].parent_cols) != 0 {
+                    continue
+                }
+                let ok_phase = if phase == 0 {
+                    bytes_eq(ctx.comp_fks[o].name_old,
+                             ctx.comp_fks[n].name_new)
+                } else if phase == 1 {
+                    ctx.comp_fks[o].meta_old != ""
+                        && ctx.comp_fks[n].meta_new != ""
+                        && fk_meta_suffix(
+                               ctx.comp_fks[o].meta_old.clone())
+                            == fk_meta_suffix(
+                                ctx.comp_fks[n].meta_new.clone())
+                } else { true }
+                if !ok_phase { continue }
+                if !have_best
+                    || cmp_bytes(ctx.comp_fks[n].name_new,
+                                 ctx.comp_fks[best].name_new)
+                        < 0 {
+                    best = n
+                    have_best = true
+                }
+            }
+            if have_best {
+                paired[o] = true
+                paired[best] = true
+                absorbed[best] = true
+                ctx.comp_fks[o].schema_new = true
+                ctx.comp_fks[o].meta_new =
+                    ctx.comp_fks[best].meta_new.clone()
+                ctx.comp_fks[o].name_new =
+                    ctx.comp_fks[best].name_new.clone()
+                ctx.comp_fks[o].name_known_new =
+                    ctx.comp_fks[best].name_known_new
+                ctx.comp_fks[o].name =
+                    ctx.comp_fks[best].name_new.clone()
+                ctx.comp_fks[o].name_known =
+                    ctx.comp_fks[best].name_known_new
+            }
+        }
+    }
+    let any_absorbed = false
+    for f in 0..absorbed.len() {
+        if absorbed[f] { any_absorbed = true }
+    }
+    if any_absorbed {
+        let kept: Vec<CompFk> = []
+        for f in 0..ctx.comp_fks.len() {
+            if !absorbed[f] {
+                kept.push(ctx.comp_fks[f].clone())
+            }
+        }
+        ctx.comp_fks = kept
+    }
+    true
 }
 
 fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
@@ -1695,20 +2128,45 @@ fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
             parent_cols.push(pcol)
         }
         if child_cols.len() == 1 {
-            // single-column FK: orphan-checked
+            // single-column FK: orphan-checked. Identity is
+            // endpoint + constraint name: two named
+            // constraints over identical columns are two FKs.
+            // An unknown name (legacy stream / config FK)
+            // matches by endpoint and adopts the known name.
+            let (cname_known, cname) =
+                fk_constraint_name(fk_meta.clone())
             let fi: u64 = 0
             let found = false
+            let fallback: u64 = 0
+            let have_fallback = false
             for f in 0..ctx.fks.len() {
-                if ctx.fks[f].child_table == ti
-                    && ctx.fks[f].parent_table == parent_ti
-                    && bytes_eq(ctx.fks[f].child_col,
-                                child_cols[0])
-                    && bytes_eq(ctx.fks[f].parent_col,
-                                parent_cols[0]) {
+                if ctx.fks[f].child_table != ti
+                    || ctx.fks[f].parent_table != parent_ti
+                    || !bytes_eq(ctx.fks[f].child_col,
+                                 child_cols[0])
+                    || !bytes_eq(ctx.fks[f].parent_col,
+                                 parent_cols[0]) {
+                    continue
+                }
+                let present_side = if is_new {
+                    ctx.fks[f].schema_new
+                } else { ctx.fks[f].schema_old }
+                if cname_known && ctx.fks[f].name_known
+                    && bytes_eq(ctx.fks[f].name, cname) {
                     fi = f
                     found = true
                     break
                 }
+                if !have_fallback && !present_side
+                    && (!cname_known
+                        || !ctx.fks[f].name_known) {
+                    fallback = f
+                    have_fallback = true
+                }
+            }
+            if !found && have_fallback {
+                fi = fallback
+                found = true
             }
             if !found {
                 if ctx.fks.len() >= MAX_FKS {
@@ -1725,22 +2183,43 @@ fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
                     nonnull_old: 0, nonnull_new: 0,
                     schema_old: false, schema_new: false,
                     from_config: false, meta_old: "",
-                    meta_new: "", skipped: false
+                    meta_new: "", skipped: false,
+                    name: cname.clone(),
+                    name_known: cname_known,
+                    name_old: [], name_new: [],
+                    name_known_old: false,
+                    name_known_new: false
                 })
+            } else if cname_known && !ctx.fks[fi].name_known {
+                ctx.fks[fi].name = cname.clone()
+                ctx.fks[fi].name_known = true
             }
             let already = if is_new { ctx.fks[fi].schema_new }
                           else { ctx.fks[fi].schema_old }
-            if already { return schema_refuse(mut ctx) }
+            if already {
+                return refuse(mut ctx,
+                    "error: duplicate foreign key constraint in snapshot schema (closed; duplicate constraints over one endpoint must be named, unnamed duplicates are unsupported)")
+            }
             if is_new {
                 ctx.fks[fi].schema_new = true
                 ctx.fks[fi].meta_new = fk_meta.clone()
+                ctx.fks[fi].name_new = cname.clone()
+                ctx.fks[fi].name_known_new = cname_known
             } else {
                 ctx.fks[fi].schema_old = true
                 ctx.fks[fi].meta_old = fk_meta.clone()
+                ctx.fks[fi].name_old = cname.clone()
+                ctx.fks[fi].name_known_old = cname_known
             }
         } else {
+            // composite identity: endpoint columns +
+            // constraint name, as for single-column FKs
+            let (cname_known, cname) =
+                fk_constraint_name(fk_meta.clone())
             let fi: u64 = 0
             let found = false
+            let fallback: u64 = 0
+            let have_fallback = false
             for f in 0..ctx.comp_fks.len() {
                 if ctx.comp_fks[f].child_table != ti
                     || ctx.comp_fks[f].parent_table != parent_ti
@@ -1758,11 +2237,26 @@ fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
                         same = false
                     }
                 }
-                if same {
+                if !same { continue }
+                let present_side = if is_new {
+                    ctx.comp_fks[f].schema_new
+                } else { ctx.comp_fks[f].schema_old }
+                if cname_known && ctx.comp_fks[f].name_known
+                    && bytes_eq(ctx.comp_fks[f].name, cname) {
                     fi = f
                     found = true
                     break
                 }
+                if !have_fallback && !present_side
+                    && (!cname_known
+                        || !ctx.comp_fks[f].name_known) {
+                    fallback = f
+                    have_fallback = true
+                }
+            }
+            if !found && have_fallback {
+                fi = fallback
+                found = true
             }
             if !found {
                 if ctx.comp_fks.len() >= MAX_FKS {
@@ -1775,19 +2269,35 @@ fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
                     parent_table: parent_ti,
                     parent_cols: parent_cols,
                     schema_old: false, schema_new: false,
-                    meta_old: "", meta_new: ""
+                    meta_old: "", meta_new: "",
+                    name: cname.clone(),
+                    name_known: cname_known,
+                    name_old: [], name_new: [],
+                    name_known_old: false,
+                    name_known_new: false
                 })
+            } else if cname_known
+                && !ctx.comp_fks[fi].name_known {
+                ctx.comp_fks[fi].name = cname.clone()
+                ctx.comp_fks[fi].name_known = true
             }
             let already = if is_new {
                 ctx.comp_fks[fi].schema_new
             } else { ctx.comp_fks[fi].schema_old }
-            if already { return schema_refuse(mut ctx) }
+            if already {
+                return refuse(mut ctx,
+                    "error: duplicate foreign key constraint in snapshot schema (closed; duplicate constraints over one endpoint must be named, unnamed duplicates are unsupported)")
+            }
             if is_new {
                 ctx.comp_fks[fi].schema_new = true
                 ctx.comp_fks[fi].meta_new = fk_meta.clone()
+                ctx.comp_fks[fi].name_new = cname.clone()
+                ctx.comp_fks[fi].name_known_new = cname_known
             } else {
                 ctx.comp_fks[fi].schema_old = true
                 ctx.comp_fks[fi].meta_old = fk_meta.clone()
+                ctx.comp_fks[fi].name_old = cname.clone()
+                ctx.comp_fks[fi].name_known_old = cname_known
             }
         }
     }
@@ -1873,6 +2383,14 @@ fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
                 } else { ctx.tables[ti].unmodeled_old.clone() }
                 if str_list_has(cur, tok.clone()) {
                     return schema_refuse(mut ctx)
+                }
+                if tok == "unsupported_charset" {
+                    // a utf8mb3/latin1 table: named and
+                    // skipped, its rows are not compared
+                    // (nothing is loaded; the good tables
+                    // still count, complete=false)
+                    mark_skipped(mut ctx, ti,
+                                 "unsupported_charset")
                 }
                 if is_new {
                     ctx.tables[ti].unmodeled_new.push(tok)
@@ -2124,6 +2642,45 @@ fn process_stream_line(mut ctx: Ctx, is_new: bool, line_in: [u8],
             clear_table_schema(mut ctx, ti, is_new)
             return true
         }
+        if eq_ascii(line[fs[0]..fe[0]], "!skip") {
+            // named non-table object (view/trigger) the
+            // producer could not model: report it, mark the
+            // comparison incomplete, count the good tables
+            if fs.len() != 4 { return schema_refuse(mut ctx) }
+            let (okdb0, db0) = decode_name(line[fs[1]..fe[1]])
+            let (okt, oname) = decode_name(line[fs[2]..fe[2]])
+            let reason = name_str(line[fs[3]..fe[3]])
+            if !okdb0 || !okt
+                || (reason != "view" && reason != "trigger") {
+                return schema_refuse(mut ctx)
+            }
+            let (okdb, db) = map_db_name(mut ctx, is_new, db0)
+            if !okdb { return false }
+            let found_item = false
+            for i in 0..ctx.skipped_items.len() {
+                if bytes_eq(ctx.skipped_items[i].db, db)
+                    && bytes_eq(ctx.skipped_items[i].name, oname)
+                    && ctx.skipped_items[i].reason == reason {
+                    if is_new {
+                        ctx.skipped_items[i].present_new = true
+                    } else {
+                        ctx.skipped_items[i].present_old = true
+                    }
+                    found_item = true
+                }
+            }
+            if !found_item {
+                if ctx.skipped_items.len() >= MAX_TABLES {
+                    return refuse(mut ctx,
+                        "error: too many skipped items (closed; schema cap exceeded)")
+                }
+                ctx.skipped_items.push(SkippedItem {
+                    db: db, name: oname, reason: reason,
+                    present_old: !is_new, present_new: is_new
+                })
+            }
+            return true
+        }
         if eq_ascii(line[fs[0]..fe[0]], "!receipt") {
             return register_receipt_line(mut ctx, is_new, line,
                                          fs, fe, mut state,
@@ -2302,6 +2859,104 @@ fn process_stream_line(mut ctx: Ctx, is_new: bool, line_in: [u8],
     set_u32be(mut scratch, 15, scratch.len() - 19)
     sorter_add(mut sorter, mut ctx, scratch.view_of())
 }
+// Head of an over-long value line (the first five fields;
+// the value itself is drained and hashed, never buffered).
+// Validates table/column/row/kind exactly as the normal
+// value path, marks the table skipped value_too_large and
+// counts the record for the receipt. Returns (ok,
+// value_offset): the value field starts at value_offset in
+// line, or 0 when the head is not a plausible value line
+// (fewer than five tabs, or a head past the name caps).
+fn process_overlong_value_head(mut ctx: Ctx, is_new: bool,
+                               line: [u8],
+                               mut state: StreamState)
+        -> (bool, u64) {
+    let tabs: Vec<u64> = []
+    for i in 0..line.len() {
+        if line[i] == 9 {
+            tabs.push(i)
+            if tabs.len() == 5 { break }
+        }
+        if i > 16384 { break }
+    }
+    if tabs.len() < 5 || tabs[4] > 16384 {
+        refuse(mut ctx,
+            "error: snapshot line too long (closed; value/schema cap exceeded)")
+        return (false, 0)
+    }
+    let db_f = line[0..tabs[0]]
+    let table_f = line[tabs[0] + 1..tabs[1]]
+    let col_f = line[tabs[1] + 1..tabs[2]]
+    let row_f = line[tabs[2] + 1..tabs[3]]
+    let kind_f = line[tabs[3] + 1..tabs[4]]
+    let ti: u64 = 0
+    let found_table = false
+    if ctx.db_maps.len() > 0 || ctx.db_canon.len() > 0 {
+        let (okdb0, db0) = decode_name(db_f)
+        let (okt0, tname0) = decode_name(table_f)
+        if okdb0 && okt0 {
+            let (okdb, db) = map_db_name(mut ctx, is_new, db0)
+            if !okdb { return (false, 0) }
+            let (foundt, tix) = find_table(ctx, db, tname0)
+            if foundt {
+                ti = tix
+                found_table = true
+            }
+        }
+    } else {
+        for t in 0..ctx.tables.len() {
+            if hex_eq_ci(db_f, ctx.tables[t].db_hex)
+                && hex_eq_ci(table_f, ctx.tables[t].table_hex) {
+                ti = t
+                found_table = true
+                break
+            }
+        }
+    }
+    if !found_table || !table_schema(ctx, ti, is_new) {
+        refuse(mut ctx,
+            "error: value for a table not in the snapshot schema (closed; wrong schema/stream pairing)")
+        return (false, 0)
+    }
+    let cid: u64 = 0
+    let found_col = false
+    for k in 0..ctx.tables[ti].col_ids.len() {
+        let c = ctx.tables[ti].col_ids[k]
+        if hex_eq_ci(col_f, ctx.cols[c].hex) {
+            cid = c
+            found_col = true
+            break
+        }
+    }
+    if !found_col || !col_schema(ctx, cid, is_new) {
+        refuse_table(mut ctx,
+            "error: value for a column not in the schema of table ",
+            ti, " (closed; wrong schema/stream pairing)")
+        return (false, 0)
+    }
+    let (okr, _row) = parse_u64_field(row_f)
+    if !okr {
+        refuse(mut ctx,
+            "error: bad row number in snapshot stream (closed)")
+        return (false, 0)
+    }
+    if kind_code(kind_f) == 0 {
+        refuse(mut ctx,
+            "error: unknown value kind in snapshot stream (closed)")
+        return (false, 0)
+    }
+    if is_new {
+        ctx.tables[ti].seen_new = true
+        ctx.cols[cid].seen_new = true
+    } else {
+        ctx.tables[ti].seen_old = true
+        ctx.cols[cid].seen_old = true
+    }
+    state.records += 1
+    mark_skipped(mut ctx, ti, "value_too_large")
+    (true, tabs[4] + 1)
+}
+
 fn ingest(mut ctx: Ctx, path: str, is_new: bool,
           mut sorter: Sorter) -> bool needs { std.sys.Fs } {
     let buf = std.bytes.Bytes.new()
@@ -2314,6 +2969,12 @@ fn ingest(mut ctx: Ctx, path: str, is_new: bool,
                               records: 0, parser: "",
                               version: 0 }
     let hash = std.crypto.Sha256.new()
+    // draining: inside an over-long value line. The value is
+    // hashed for the receipt and discarded chunk by chunk;
+    // its table is already marked skipped. A stored photo
+    // or PDF must not undo the value_too_large skip with a
+    // structural line-cap refusal.
+    let draining = false
     while true {
         let nl: u64 = 0
         let has_nl = false
@@ -2323,14 +2984,60 @@ fn ingest(mut ctx: Ctx, path: str, is_new: bool,
             if v[i] == 10 { nl = i; has_nl = true; break }
             i += 1
         }
-        if has_nl {
+        if draining {
+            let seg_end = if has_nl { nl } else { buf.len() }
+            for k in off..seg_end {
+                if buf.view_of()[k] == 9 {
+                    return refuse(mut ctx,
+                        "error: malformed value line, want 6 tab-separated fields (closed)")
+                }
+            }
+            hash.update(buf.view_of()[off..seg_end])
+            if has_nl {
+                hash.update(std.bytes.of_str("\n"))
+                draining = false
+                off = nl + 1
+                if off > 131072 {
+                    buf.consume(off)
+                    off = 0
+                }
+                continue
+            }
+            if eof {
+                return receipt_refuse(mut ctx,
+                    "truncated final line (no newline)")
+            }
+            off = buf.len()
+        } else if has_nl {
             let line = buf.view_of()[off..nl]
             let cap = if line.len() > 0 && line[0] == 33 {
                 8388608
             } else { MAX_LINE }
             if nl - off > cap {
-                return refuse(mut ctx,
-                    "error: snapshot line too long (closed; value/schema cap exceeded)")
+                // an over-long value line that arrived whole:
+                // same drain/skip treatment, hashed exactly
+                if line.len() == 0 || line[0] == 33
+                    || !state.header || state.receipt {
+                    return refuse(mut ctx,
+                        "error: snapshot line too long (closed; value/schema cap exceeded)")
+                }
+                let (okh, voff) = process_overlong_value_head(
+                    mut ctx, is_new, line, mut state)
+                if !okh { return false }
+                for k in voff..line.len() {
+                    if line[k] == 9 {
+                        return refuse(mut ctx,
+                            "error: malformed value line, want 6 tab-separated fields (closed)")
+                    }
+                }
+                hash.update(line)
+                hash.update(std.bytes.of_str("\n"))
+                off = nl + 1
+                if off > 131072 {
+                    buf.consume(off)
+                    off = 0
+                }
+                continue
             }
             let digest = ""
             if state.receipt {
@@ -2354,15 +3061,32 @@ fn ingest(mut ctx: Ctx, path: str, is_new: bool,
                 off = 0
             }
             continue
-        }
-        if eof {
+        } else if eof {
             if off < buf.len() {
                 return receipt_refuse(mut ctx,
                     "truncated final line (no newline)")
             }
             break
-        }
-        if buf.len() - off > 8388608 {
+        } else if buf.len() - off > MAX_LINE && state.header
+            && !state.receipt && buf.len() > off
+            && buf.view_of()[off] != 33 {
+            // partial line past the value cap with no newline
+            // yet: start draining it instead of buffering a
+            // whole oversized value
+            let (okh, voff) = process_overlong_value_head(
+                mut ctx, is_new, buf.view_of()[off..buf.len()],
+                mut state)
+            if !okh { return false }
+            for k in off + voff..buf.len() {
+                if buf.view_of()[k] == 9 {
+                    return refuse(mut ctx,
+                        "error: malformed value line, want 6 tab-separated fields (closed)")
+                }
+            }
+            hash.update(buf.view_of()[off..buf.len()])
+            draining = true
+            off = buf.len()
+        } else if buf.len() - off > 8388608 {
             return refuse(mut ctx,
                 "error: snapshot line too long (closed; value/schema cap exceeded)")
         }
@@ -2460,6 +3184,16 @@ fn strict_check(mut ctx: Ctx) -> bool {
                 "error: strict mode refuses foreign key with uncountable orphans on table ",
                 ctx.fks[f].child_table, " (closed)")
         }
+    }
+    for i in 0..ctx.skipped_items.len() {
+        let msg = "error: strict mode refuses skipped "
+        msg.push(ctx.skipped_items[i].reason.clone())
+        msg.push(" ")
+        msg.push(name_str(ctx.skipped_items[i].db))
+        msg.push(".")
+        msg.push(name_str(ctx.skipped_items[i].name))
+        msg.push(" (closed; drop --strict for a complete=false report)")
+        return refuse(mut ctx, msg)
     }
     true
 }
@@ -3501,11 +4235,153 @@ fn sorted_fks(ctx: Ctx) -> Vec<u64> {
             c = cmp_bytes(ctx.fks[a].parent_col,
                           ctx.fks[b].parent_col)
         }
+        if c == 0 {
+            c = cmp_bytes(ctx.fks[a].name, ctx.fks[b].name)
+        }
         if c < 0 { std.Ordering.Less }
         else if c > 0 { std.Ordering.Greater }
         else { std.Ordering.Equal }
     })
     idx
+}
+
+fn cmp_name_lists(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let c = cmp_bytes(a[i], b[i])
+        if c != 0 { return c }
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    0
+}
+
+fn sorted_comp_fks(ctx: Ctx) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0..ctx.comp_fks.len() { idx.push(i) }
+    idx.sort_by(|a, b| {
+        let ca = ctx.comp_fks[a].child_table
+        let cb = ctx.comp_fks[b].child_table
+        let pa = ctx.comp_fks[a].parent_table
+        let pb = ctx.comp_fks[b].parent_table
+        let c = cmp_bytes(ctx.tables[ca].db, ctx.tables[cb].db)
+        if c == 0 {
+            c = cmp_bytes(ctx.tables[ca].name,
+                          ctx.tables[cb].name)
+        }
+        if c == 0 {
+            c = cmp_name_lists(ctx.comp_fks[a].child_cols,
+                               ctx.comp_fks[b].child_cols)
+        }
+        if c == 0 {
+            c = cmp_bytes(ctx.tables[pa].db, ctx.tables[pb].db)
+        }
+        if c == 0 {
+            c = cmp_bytes(ctx.tables[pa].name,
+                          ctx.tables[pb].name)
+        }
+        if c == 0 {
+            c = cmp_name_lists(ctx.comp_fks[a].parent_cols,
+                               ctx.comp_fks[b].parent_cols)
+        }
+        if c == 0 {
+            c = cmp_bytes(ctx.comp_fks[a].name,
+                          ctx.comp_fks[b].name)
+        }
+        if c < 0 { std.Ordering.Less }
+        else if c > 0 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    idx
+}
+
+fn sorted_skipped_items(ctx: Ctx) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0..ctx.skipped_items.len() { idx.push(i) }
+    idx.sort_by(|a, b| {
+        let c = cmp_bytes(ctx.skipped_items[a].db,
+                          ctx.skipped_items[b].db)
+        if c == 0 {
+            c = cmp_bytes(ctx.skipped_items[a].name,
+                          ctx.skipped_items[b].name)
+        }
+        if c == 0 {
+            c = cmp_bytes(
+                std.bytes.of_str(
+                    ctx.skipped_items[a].reason.clone()),
+                std.bytes.of_str(
+                    ctx.skipped_items[b].reason.clone()))
+        }
+        if c < 0 { std.Ordering.Less }
+        else if c > 0 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    idx
+}
+
+// ,"constraint":"name" or ,"constraint":null (unnamed or
+// name unknown from a legacy/config FK)
+fn json_constraint(mut s: str, name: Vec<u8>, known: bool) {
+    s.push(",\"constraint\":")
+    if known && name.len() > 0 {
+        json_name(mut s, name)
+    } else {
+        s.push("null")
+    }
+}
+
+// CSV metric for an FK detail row: the constraint name when
+// named (duplicate constraints stay distinguishable), else
+// "present" as before.
+fn fk_metric(name: Vec<u8>, known: bool) -> str {
+    if known && name.len() > 0 { name_str(name) }
+    else { "present" }
+}
+
+// ,"constraint_old":...,"constraint_new":... (null when
+// unnamed or unknown on that side)
+fn json_constraint_pair(mut s: str,
+                        name_old: Vec<u8>, known_old: bool,
+                        name_new: Vec<u8>, known_new: bool) {
+    s.push(",\"constraint_old\":")
+    if known_old && name_old.len() > 0 {
+        json_name(mut s, name_old)
+    } else {
+        s.push("null")
+    }
+    s.push(",\"constraint_new\":")
+    if known_new && name_new.len() > 0 {
+        json_name(mut s, name_new)
+    } else {
+        s.push("null")
+    }
+}
+
+// CSV metric naming both sides of a rename / rule change:
+// "old->new", with "-" for an unnamed side.
+fn fk_metric_pair(name_old: Vec<u8>, known_old: bool,
+                  name_new: Vec<u8>, known_new: bool) -> str {
+    let out = if known_old && name_old.len() > 0 {
+        name_str(name_old)
+    } else { "-" }
+    out.push("->")
+    if known_new && name_new.len() > 0 {
+        out.push(name_str(name_new))
+    } else {
+        out.push("-")
+    }
+    out
+}
+
+// Column list as one CSV field: names joined with '+'
+// (csv_field quotes the field if a name carries a comma).
+fn joined_names(names: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..names.len() {
+        if i > 0 { out.push(43) }
+        for k in 0..names[i].len() { out.push(names[i][k]) }
+    }
+    out
 }
 
 fn json_name(mut s: str, d: [u8]) {
@@ -3584,44 +4460,196 @@ fn json_u64(mut s: str, key: str, v: u64, comma: bool) {
 }
 
 // Index descriptors diff as a multiset: reordering indexes
-// is not a change, adding a duplicate is. Returns the
-// descriptors in b beyond a's multiplicity, sorted.
-fn idx_diff_list(a: Vec<str>, b: Vec<str>) -> Vec<str> {
-    let sa: Vec<str> = []
-    for i in 0..a.len() { sa.push(a[i].clone()) }
-    let sb: Vec<str> = []
-    for i in 0..b.len() { sb.push(b[i].clone()) }
-    sa.sort_by(|x, y| {
-        let c = cmp_bytes(std.bytes.of_str(x.clone()),
-                          std.bytes.of_str(y.clone()))
-        if c < 0 { std.Ordering.Less }
-        else if c > 0 { std.Ordering.Greater }
-        else { std.Ordering.Equal }
-    })
-    sb.sort_by(|x, y| {
-        let c = cmp_bytes(std.bytes.of_str(x.clone()),
-                          std.bytes.of_str(y.clone()))
-        if c < 0 { std.Ordering.Less }
-        else if c > 0 { std.Ordering.Greater }
-        else { std.Ordering.Equal }
-    })
-    let out: Vec<str> = []
-    let i: u64 = 0
-    let j: u64 = 0
-    while j < sb.len() {
-        if i < sa.len() && sa[i] == sb[j] {
-            i += 1
-            j += 1
-        } else if i < sa.len() && cmp_bytes(
-                std.bytes.of_str(sa[i].clone()),
-                std.bytes.of_str(sb[j].clone())) < 0 {
-            i += 1
-        } else {
-            out.push(sb[j].clone())
-            j += 1
+// is not a change, adding a duplicate is. A name-only
+// change (same kind and definition -- key parts, prefix,
+// direction, using, visibility, options -- under a new
+// index name, as when a server renumbers an index) pairs
+// as one index_renamed entry, analogous to fk_renamed:
+// schemas differ (never identical), but it is not an index
+// dropped plus an index created. Pairing inside each
+// definition group is by sorted name after exact
+// descriptors cancel; only unpaired indexes are added /
+// removed. A descriptor whose name field is neither "-"
+// (unnamed) nor hex never rename-pairs, only exact-matches.
+struct IdxDiff { ti: u64, desc: str }
+struct IdxRename {
+    ti: u64, old_desc: str, new_desc: str,
+    old_name: Vec<u8>, new_name: Vec<u8>,
+    old_named: bool, new_named: bool
+}
+
+// Parse "kind:name_hex_or_-:rest" into (ok, named, name,
+// definition) where definition is "kind:rest".
+fn idx_parse(desc: str) -> (bool, bool, Vec<u8>, str) {
+    let empty: Vec<u8> = []
+    let b = std.bytes.of_str(desc)
+    let c1: u64 = 0
+    while c1 < b.len() && b[c1] != 58 { c1 += 1 }
+    if c1 >= b.len() { return (false, false, empty, desc.clone()) }
+    let c2 = c1 + 1
+    while c2 < b.len() && b[c2] != 58 { c2 += 1 }
+    if c2 >= b.len() { return (false, false, empty, desc.clone()) }
+    let definition = name_str(b[0..c1])
+    definition.push(":")
+    definition.push(name_str(b[c2 + 1..b.len()]))
+    if c2 == c1 + 2 && b[c1 + 1] == 45 {
+        return (true, false, empty, definition)
+    }
+    let (ok, name) = decode_name(b[c1 + 1..c2])
+    if !ok { return (false, false, empty, desc.clone()) }
+    (true, true, name, definition)
+}
+
+struct IdxParsed {
+    desc: str, definition: str, name: Vec<u8>,
+    named: bool, ok: bool
+}
+
+fn idx_parsed(desc: str) -> IdxParsed {
+    let (ok, named, name, definition) = idx_parse(desc.clone())
+    IdxParsed { desc: desc.clone(), definition: definition,
+                name: name, named: named, ok: ok }
+}
+
+fn idx_pairing(ctx: Ctx)
+        -> (Vec<IdxDiff>, Vec<IdxDiff>, Vec<IdxRename>) {
+    let added: Vec<IdxDiff> = []
+    let removed: Vec<IdxDiff> = []
+    let renamed: Vec<IdxRename> = []
+    let tids = sorted_tables(ctx)
+    for k in 0..tids.len() {
+        let ti = tids[k]
+        let old_list = ctx.tables[ti].idx_old.clone()
+        let new_list = ctx.tables[ti].idx_new.clone()
+        let used_new: Vec<bool> = []
+        for _j in 0..new_list.len() { used_new.push(false) }
+        let left_old: Vec<IdxParsed> = []
+        for i in 0..old_list.len() {
+            let matched = false
+            for j in 0..new_list.len() {
+                if !used_new[j] && old_list[i] == new_list[j] {
+                    used_new[j] = true
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                left_old.push(idx_parsed(old_list[i].clone()))
+            }
+        }
+        let left_new: Vec<IdxParsed> = []
+        for j in 0..new_list.len() {
+            if !used_new[j] {
+                left_new.push(idx_parsed(new_list[j].clone()))
+            }
+        }
+        // rename-pair leftovers inside each definition
+        // group, by sorted name on both sides
+        left_old.sort_by(|a, b| {
+            let c = cmp_bytes(
+                std.bytes.of_str(a.definition.clone()),
+                std.bytes.of_str(b.definition.clone()))
+            if c == 0 { c = cmp_bytes(a.name, b.name) }
+            if c == 0 {
+                c = cmp_bytes(std.bytes.of_str(a.desc.clone()),
+                              std.bytes.of_str(b.desc.clone()))
+            }
+            if c < 0 { std.Ordering.Less }
+            else if c > 0 { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+        left_new.sort_by(|a, b| {
+            let c = cmp_bytes(
+                std.bytes.of_str(a.definition.clone()),
+                std.bytes.of_str(b.definition.clone()))
+            if c == 0 { c = cmp_bytes(a.name, b.name) }
+            if c == 0 {
+                c = cmp_bytes(std.bytes.of_str(a.desc.clone()),
+                              std.bytes.of_str(b.desc.clone()))
+            }
+            if c < 0 { std.Ordering.Less }
+            else if c > 0 { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+        let paired_new: Vec<bool> = []
+        for _j in 0..left_new.len() { paired_new.push(false) }
+        let table_renamed: Vec<IdxRename> = []
+        let table_removed: Vec<str> = []
+        for oi in 0..left_old.len() {
+            let best: u64 = 0
+            let have_best = false
+            if left_old[oi].ok {
+                for ni in 0..left_new.len() {
+                    if paired_new[ni] { continue }
+                    if left_new[ni].ok
+                        && left_new[ni].definition
+                            == left_old[oi].definition {
+                        best = ni
+                        have_best = true
+                        break
+                    }
+                }
+            }
+            if have_best {
+                paired_new[best] = true
+                table_renamed.push(IdxRename {
+                    ti: ti,
+                    old_desc: left_old[oi].desc.clone(),
+                    new_desc: left_new[best].desc.clone(),
+                    old_name: left_old[oi].name.clone(),
+                    new_name: left_new[best].name.clone(),
+                    old_named: left_old[oi].named,
+                    new_named: left_new[best].named
+                })
+            } else {
+                table_removed.push(left_old[oi].desc.clone())
+            }
+        }
+        let table_added: Vec<str> = []
+        for ni in 0..left_new.len() {
+            if !paired_new[ni] {
+                table_added.push(left_new[ni].desc.clone())
+            }
+        }
+        table_added.sort_by(|x, y| {
+            let c = cmp_bytes(std.bytes.of_str(x.clone()),
+                              std.bytes.of_str(y.clone()))
+            if c < 0 { std.Ordering.Less }
+            else if c > 0 { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+        table_removed.sort_by(|x, y| {
+            let c = cmp_bytes(std.bytes.of_str(x.clone()),
+                              std.bytes.of_str(y.clone()))
+            if c < 0 { std.Ordering.Less }
+            else if c > 0 { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+        table_renamed.sort_by(|a, b| {
+            let c = cmp_bytes(a.old_name, b.old_name)
+            if c == 0 { c = cmp_bytes(a.new_name, b.new_name) }
+            if c == 0 {
+                c = cmp_bytes(
+                    std.bytes.of_str(a.old_desc.clone()),
+                    std.bytes.of_str(b.old_desc.clone()))
+            }
+            if c < 0 { std.Ordering.Less }
+            else if c > 0 { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+        for j in 0..table_added.len() {
+            added.push(IdxDiff { ti: ti,
+                                 desc: table_added[j].clone() })
+        }
+        for j in 0..table_removed.len() {
+            removed.push(IdxDiff {
+                ti: ti, desc: table_removed[j].clone() })
+        }
+        for j in 0..table_renamed.len() {
+            renamed.push(table_renamed[j].clone())
         }
     }
-    out
+    (added, removed, renamed)
 }
 
 // Column declaration order is schema (SELECT * order,
@@ -3675,7 +4703,8 @@ struct Totals {
     order_changed: u64, unmodeled_added: u64,
     unmodeled_removed: u64, engines_changed: u64,
     fk_meta_changed: u64, comp_fk_meta_changed: u64,
-    skipped_tables: u64,
+    fk_renamed: u64, comp_fk_renamed: u64, idx_renamed: u64,
+    skipped_tables: u64, skipped_items: u64,
     identical: bool, identical_modeled: bool,
     complete: bool, full_schema_unknown: bool
 }
@@ -3692,7 +4721,10 @@ fn compute_totals(ctx: Ctx) -> Totals {
                      idx_removed: 0, order_changed: 0,
                      unmodeled_added: 0, unmodeled_removed: 0,
                      engines_changed: 0, fk_meta_changed: 0,
-                     comp_fk_meta_changed: 0, skipped_tables: 0,
+                     comp_fk_meta_changed: 0,
+                     fk_renamed: 0, comp_fk_renamed: 0,
+                     idx_renamed: 0, skipped_tables: 0,
+                     skipped_items: 0,
                      identical: true, identical_modeled: true,
                      complete: true, full_schema_unknown: false }
     for i in 0..ctx.tables.len() {
@@ -3775,11 +4807,11 @@ fn compute_totals(ctx: Ctx) -> Totals {
         if ctx.fks[i].schema_old && !ctx.fks[i].schema_new {
             t.fks_removed += 1
         }
-        if ctx.fks[i].schema_old && ctx.fks[i].schema_new
-            && ctx.fks[i].meta_old != ""
-            && ctx.fks[i].meta_new != ""
-            && ctx.fks[i].meta_old != ctx.fks[i].meta_new {
+        if fk_meta_changed(ctx, i) {
             t.fk_meta_changed += 1
+        }
+        if fk_is_renamed(ctx, i) {
+            t.fk_renamed += 1
         }
         if ctx.fks[i].skipped { t.complete = false }
     }
@@ -3792,26 +4824,34 @@ fn compute_totals(ctx: Ctx) -> Totals {
             && !ctx.comp_fks[i].schema_new {
             t.comp_removed += 1
         }
-        if ctx.comp_fks[i].schema_old
-            && ctx.comp_fks[i].schema_new
-            && ctx.comp_fks[i].meta_old != ""
-            && ctx.comp_fks[i].meta_new != ""
-            && ctx.comp_fks[i].meta_old
-                != ctx.comp_fks[i].meta_new {
+        if comp_fk_meta_changed(ctx, i) {
             t.comp_fk_meta_changed += 1
         }
+        if comp_fk_is_renamed(ctx, i) {
+            t.comp_fk_renamed += 1
+        }
     }
-    for i in 0..ctx.tables.len() {
-        t.idx_added += idx_diff_list(ctx.tables[i].idx_old,
-                                     ctx.tables[i].idx_new).len()
-        t.idx_removed += idx_diff_list(ctx.tables[i].idx_new,
-                                       ctx.tables[i].idx_old).len()
+    let (idx_added_list, idx_removed_list, idx_renamed_list) =
+        idx_pairing(ctx)
+    t.idx_added = idx_added_list.len()
+    t.idx_removed = idx_removed_list.len()
+    t.idx_renamed = idx_renamed_list.len()
+    t.skipped_items = ctx.skipped_items.len()
+    if t.skipped_items > 0 {
+        // a view/trigger definition was not compared at all
+        t.complete = false
+        t.full_schema_unknown = true
     }
-    // identical_modeled: rows + modelled schema equal.
-    // identical additionally requires completeness, so a
-    // CHECK-only pair (or any unmodeled/skipped table) is
-    // never an unqualified identical and never exits 0.
+    // identical_modeled: rows + modelled schema equal AND
+    // every table actually compared. A skipped table/item
+    // makes it false: its rows were not matched, so modelled
+    // identity is not proven (Duet v4: identical_modeled was
+    // true over a skipped table whose receipt counts already
+    // proved a difference). identical additionally requires
+    // completeness, so a CHECK-only pair is never an
+    // unqualified identical and never exits 0.
     t.identical_modeled =
+        t.skipped_tables == 0 && t.skipped_items == 0 &&
         t.added + t.deleted + t.changed == 0
         && t.tables_added + t.tables_removed == 0
         && t.cols_added + t.cols_removed + t.cols_changed == 0
@@ -3823,6 +4863,7 @@ fn compute_totals(ctx: Ctx) -> Totals {
         && t.unmodeled_added + t.unmodeled_removed == 0
         && t.engines_changed == 0
         && t.fk_meta_changed + t.comp_fk_meta_changed == 0
+        && t.fk_renamed + t.comp_fk_renamed + t.idx_renamed == 0
     t.identical = t.identical_modeled && t.complete
     t
 }
@@ -3852,7 +4893,8 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
     s.push(",\"parser_pin\":\"blood-mask/9\"")
     s.push(",\"schema_scope\":\"modeled_only\"")
     s.push(",\"schema_modeled\":[\"tables\",\"columns\",\"column_order\",\"column_types\",\"enum_set_members\",\"auto_increment\",\"defaults\",\"primary_keys\",\"unique_and_other_indexes\",\"foreign_keys\",\"foreign_key_names_and_actions\",\"engine\"]")
-    s.push(",\"schema_unmodeled\":[\"check_constraints\",\"generated_columns\",\"column_comments\",\"on_update\",\"table_options\",\"table_comment\",\"partitioning\"]")
+    s.push(",\"schema_unmodeled\":[\"check_constraints\",\"generated_columns\",\"column_comments\",\"on_update\",\"table_options\",\"table_comment\",\"partitioning\",\"unsupported_charset\"]")
+    s.push(",\"schema_ignored\":[\"auto_increment_counter\",\"table_default_collation_without_text_columns\"]")
     s.push(",\"unmodeled_presence\":\"per-table presence only; contents not compared, presence makes complete=false and full_schema_unknown=true; --strict refuses\"")
     s.push(",\"keys_compared_by\":\"bytes\"")
     s.push(",\"value_equality\":\"typed canonical; string and bytes exact bytes, no collation\"")
@@ -3868,7 +4910,9 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
     json_u64(mut s, "rows_old", tot.rows_old, true)
     json_u64(mut s, "rows_new", tot.rows_new, true)
     json_u64(mut s, "orphans_old", tot.orphans_old, true)
-    json_u64(mut s, "orphans_new", tot.orphans_new, false)
+    json_u64(mut s, "orphans_new", tot.orphans_new, true)
+    json_u64(mut s, "skipped_tables", tot.skipped_tables, true)
+    json_u64(mut s, "skipped_items", tot.skipped_items, false)
     s.push("},\"tables\":[")
     let tids = sorted_tables(ctx)
     let cids = sorted_cols(ctx)
@@ -4083,7 +5127,10 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
                 json_name(mut s, ctx.tables[pt].name)
                 s.push(",\"column\":")
                 json_name(mut s, ctx.fks[f].parent_col)
-                s.push("}}")
+                s.push("}")
+                json_constraint(mut s, ctx.fks[f].name,
+                                ctx.fks[f].name_known)
+                s.push("}")
             }
         }
     }
@@ -4094,7 +5141,9 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
             s.push("],\"composite_foreign_keys_removed\":[")
         }
         first = true
-        for f in 0..ctx.comp_fks.len() {
+        let cfids = sorted_comp_fks(ctx)
+        for k in 0..cfids.len() {
+            let f = cfids[k]
             let hit = if pass == 0 {
                 ctx.comp_fks[f].schema_new
                     && !ctx.comp_fks[f].schema_old
@@ -4119,8 +5168,84 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
                 json_name(mut s, ctx.tables[pt].name)
                 s.push(",\"columns\":")
                 json_name_list(mut s, ctx.comp_fks[f].parent_cols)
-                s.push("}}")
+                s.push("}")
+                json_constraint(mut s, ctx.comp_fks[f].name,
+                                ctx.comp_fks[f].name_known)
+                s.push("}")
             }
+        }
+    }
+    s.push("],\"foreign_keys_renamed\":[")
+    first = true
+    for k in 0..fids_all.len() {
+        let f = fids_all[k]
+        if fk_is_renamed(ctx, f) {
+            if !first { s.push(",") }
+            first = false
+            let ct = ctx.fks[f].child_table
+            let pt = ctx.fks[f].parent_table
+            s.push("{\"child\":{\"db\":")
+            json_name(mut s, ctx.tables[ct].db)
+            s.push(",\"table\":")
+            json_name(mut s, ctx.tables[ct].name)
+            s.push(",\"column\":")
+            json_name(mut s, ctx.fks[f].child_col)
+            s.push("},\"parent\":{\"db\":")
+            json_name(mut s, ctx.tables[pt].db)
+            s.push(",\"table\":")
+            json_name(mut s, ctx.tables[pt].name)
+            s.push(",\"column\":")
+            json_name(mut s, ctx.fks[f].parent_col)
+            s.push("}")
+            json_constraint_pair(mut s,
+                ctx.fks[f].name_old,
+                ctx.fks[f].name_known_old,
+                ctx.fks[f].name_new,
+                ctx.fks[f].name_known_new)
+            s.push(",\"old_meta\":")
+            json_name(mut s,
+                      std.bytes.of_str(ctx.fks[f].meta_old.clone()))
+            s.push(",\"new_meta\":")
+            json_name(mut s,
+                      std.bytes.of_str(ctx.fks[f].meta_new.clone()))
+            s.push("}")
+        }
+    }
+    s.push("],\"composite_foreign_keys_renamed\":[")
+    first = true
+    let cfids_renamed = sorted_comp_fks(ctx)
+    for k in 0..cfids_renamed.len() {
+        let f = cfids_renamed[k]
+        if comp_fk_is_renamed(ctx, f) {
+            if !first { s.push(",") }
+            first = false
+            let ct = ctx.comp_fks[f].child_table
+            let pt = ctx.comp_fks[f].parent_table
+            s.push("{\"child\":{\"db\":")
+            json_name(mut s, ctx.tables[ct].db)
+            s.push(",\"table\":")
+            json_name(mut s, ctx.tables[ct].name)
+            s.push(",\"columns\":")
+            json_name_list(mut s, ctx.comp_fks[f].child_cols)
+            s.push("},\"parent\":{\"db\":")
+            json_name(mut s, ctx.tables[pt].db)
+            s.push(",\"table\":")
+            json_name(mut s, ctx.tables[pt].name)
+            s.push(",\"columns\":")
+            json_name_list(mut s, ctx.comp_fks[f].parent_cols)
+            s.push("}")
+            json_constraint_pair(mut s,
+                ctx.comp_fks[f].name_old,
+                ctx.comp_fks[f].name_known_old,
+                ctx.comp_fks[f].name_new,
+                ctx.comp_fks[f].name_known_new)
+            s.push(",\"old_meta\":")
+            json_name(mut s, std.bytes.of_str(
+                ctx.comp_fks[f].meta_old.clone()))
+            s.push(",\"new_meta\":")
+            json_name(mut s, std.bytes.of_str(
+                ctx.comp_fks[f].meta_new.clone()))
+            s.push("}")
         }
     }
     s.push("],\"column_order_changed\":[")
@@ -4205,10 +5330,7 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
     first = true
     for k in 0..fids_all.len() {
         let f = fids_all[k]
-        if ctx.fks[f].schema_old && ctx.fks[f].schema_new
-            && ctx.fks[f].meta_old != ""
-            && ctx.fks[f].meta_new != ""
-            && ctx.fks[f].meta_old != ctx.fks[f].meta_new {
+        if fk_meta_changed(ctx, f) {
             if !first { s.push(",") }
             first = false
             let ct = ctx.fks[f].child_table
@@ -4225,7 +5347,15 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
             json_name(mut s, ctx.tables[pt].name)
             s.push(",\"column\":")
             json_name(mut s, ctx.fks[f].parent_col)
-            s.push("},\"old_meta\":")
+            s.push("}")
+            json_constraint(mut s, ctx.fks[f].name,
+                            ctx.fks[f].name_known)
+            json_constraint_pair(mut s,
+                ctx.fks[f].name_old,
+                ctx.fks[f].name_known_old,
+                ctx.fks[f].name_new,
+                ctx.fks[f].name_known_new)
+            s.push(",\"old_meta\":")
             json_name(mut s,
                       std.bytes.of_str(ctx.fks[f].meta_old.clone()))
             s.push(",\"new_meta\":")
@@ -4236,13 +5366,10 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
     }
     s.push("],\"composite_foreign_key_meta_changed\":[")
     first = true
-    for f in 0..ctx.comp_fks.len() {
-        if ctx.comp_fks[f].schema_old
-            && ctx.comp_fks[f].schema_new
-            && ctx.comp_fks[f].meta_old != ""
-            && ctx.comp_fks[f].meta_new != ""
-            && ctx.comp_fks[f].meta_old
-                != ctx.comp_fks[f].meta_new {
+    let cfids_meta = sorted_comp_fks(ctx)
+    for k in 0..cfids_meta.len() {
+        let f = cfids_meta[k]
+        if comp_fk_meta_changed(ctx, f) {
             if !first { s.push(",") }
             first = false
             let ct = ctx.comp_fks[f].child_table
@@ -4259,7 +5386,15 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
             json_name(mut s, ctx.tables[pt].name)
             s.push(",\"columns\":")
             json_name_list(mut s, ctx.comp_fks[f].parent_cols)
-            s.push("},\"old_meta\":")
+            s.push("}")
+            json_constraint(mut s, ctx.comp_fks[f].name,
+                            ctx.comp_fks[f].name_known)
+            json_constraint_pair(mut s,
+                ctx.comp_fks[f].name_old,
+                ctx.comp_fks[f].name_known_old,
+                ctx.comp_fks[f].name_new,
+                ctx.comp_fks[f].name_known_new)
+            s.push(",\"old_meta\":")
             json_name(mut s, std.bytes.of_str(
                 ctx.comp_fks[f].meta_old.clone()))
             s.push(",\"new_meta\":")
@@ -4268,6 +5403,8 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
             s.push("}")
         }
     }
+    let (idx_added_list, idx_removed_list, idx_renamed_list) =
+        idx_pairing(ctx)
     for pass in 0..2 {
         if pass == 0 {
             s.push("],\"indexes_added\":[")
@@ -4275,28 +5412,51 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
             s.push("],\"indexes_removed\":[")
         }
         first = true
-        for k in 0..tids.len() {
-            let ti = tids[k]
-            let diff = if pass == 0 {
-                idx_diff_list(ctx.tables[ti].idx_old,
-                              ctx.tables[ti].idx_new)
-            } else {
-                idx_diff_list(ctx.tables[ti].idx_new,
-                              ctx.tables[ti].idx_old)
-            }
-            for j in 0..diff.len() {
-                if !first { s.push(",") }
-                first = false
-                s.push("{\"db\":")
-                json_name(mut s, ctx.tables[ti].db)
-                s.push(",\"table\":")
-                json_name(mut s, ctx.tables[ti].name)
-                s.push(",\"index\":")
-                json_name(mut s,
-                          std.bytes.of_str(diff[j].clone()))
-                s.push("}")
-            }
+        let diff = if pass == 0 { idx_added_list.clone() }
+                   else { idx_removed_list.clone() }
+        for j in 0..diff.len() {
+            if !first { s.push(",") }
+            first = false
+            let ti = diff[j].ti
+            s.push("{\"db\":")
+            json_name(mut s, ctx.tables[ti].db)
+            s.push(",\"table\":")
+            json_name(mut s, ctx.tables[ti].name)
+            s.push(",\"index\":")
+            json_name(mut s,
+                      std.bytes.of_str(diff[j].desc.clone()))
+            s.push("}")
         }
+    }
+    s.push("],\"indexes_renamed\":[")
+    first = true
+    for j in 0..idx_renamed_list.len() {
+        if !first { s.push(",") }
+        first = false
+        let ti = idx_renamed_list[j].ti
+        s.push("{\"db\":")
+        json_name(mut s, ctx.tables[ti].db)
+        s.push(",\"table\":")
+        json_name(mut s, ctx.tables[ti].name)
+        s.push(",\"old_name\":")
+        if idx_renamed_list[j].old_named {
+            json_name(mut s, idx_renamed_list[j].old_name)
+        } else {
+            s.push("null")
+        }
+        s.push(",\"new_name\":")
+        if idx_renamed_list[j].new_named {
+            json_name(mut s, idx_renamed_list[j].new_name)
+        } else {
+            s.push("null")
+        }
+        s.push(",\"old_index\":")
+        json_name(mut s, std.bytes.of_str(
+            idx_renamed_list[j].old_desc.clone()))
+        s.push(",\"new_index\":")
+        json_name(mut s, std.bytes.of_str(
+            idx_renamed_list[j].new_desc.clone()))
+        s.push("}")
     }
     s.push("]},\"skipped_tables\":[")
     first = true
@@ -4316,9 +5476,42 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
             json_u64(mut s, "rows_old", ctx.tables[ti].rows_old,
                      true)
             json_u64(mut s, "rows_new", ctx.tables[ti].rows_new,
-                     false)
+                     true)
+            let counts_differ =
+                ctx.tables[ti].rows_old
+                    != ctx.tables[ti].rows_new
+            json_bool(mut s, "row_counts_differ",
+                      counts_differ, true)
+            s.push("\"note\":")
+            if counts_differ {
+                json_name(mut s, std.bytes.of_str(
+                    "receipt row counts differ: rows provably differ, contents not compared"))
+            } else {
+                s.push("null")
+            }
             s.push("}")
         }
+    }
+    s.push("],\"skipped_items\":[")
+    first = true
+    let sids = sorted_skipped_items(ctx)
+    for k in 0..sids.len() {
+        let i = sids[k]
+        if !first { s.push(",") }
+        first = false
+        s.push("{\"db\":")
+        json_name(mut s, ctx.skipped_items[i].db)
+        s.push(",\"name\":")
+        json_name(mut s, ctx.skipped_items[i].name)
+        s.push(",\"reason\":")
+        json_name(mut s, std.bytes.of_str(
+            ctx.skipped_items[i].reason.clone()))
+        s.push(",")
+        json_bool(mut s, "present_old",
+                  ctx.skipped_items[i].present_old, true)
+        json_bool(mut s, "present_new",
+                  ctx.skipped_items[i].present_new, false)
+        s.push("}")
     }
     s.push("],\"foreign_keys\":[")
     let fids = sorted_fks(ctx)
@@ -4350,7 +5543,16 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
                   true)
         json_bool(mut s, "present_new", ctx.fks[f].schema_new,
                   true)
-        json_bool(mut s, "skipped", ctx.fks[f].skipped, false)
+        json_bool(mut s, "skipped", ctx.fks[f].skipped, true)
+        s.push("\"constraint\":")
+        if ctx.fks[f].name_known && ctx.fks[f].name.len() > 0 {
+            json_name(mut s, ctx.fks[f].name)
+        } else {
+            s.push("null")
+        }
+        json_constraint_pair(mut s,
+            ctx.fks[f].name_old, ctx.fks[f].name_known_old,
+            ctx.fks[f].name_new, ctx.fks[f].name_known_new)
         s.push("}")
     }
     s.push("]}\n")
@@ -4401,7 +5603,7 @@ fn csv_row(mut s: str, section: str, db: [u8], table: [u8],
     s.push(",")
     csv_field(mut s, pcol)
     s.push(",")
-    s.push(metric.clone())
+    csv_field(mut s, std.bytes.of_str(metric.clone()))
     s.push(",")
     std.text.push_u64(mut s, value)
     s.push("\n")
@@ -4422,6 +5624,13 @@ fn build_csv(ctx: Ctx, tot: Totals) -> str {
             if tot.full_schema_unknown { 1 } else { 0 })
     csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
             "skipped_tables", tot.skipped_tables)
+    csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
+            "skipped_items", tot.skipped_items)
+    csv_row(mut s, "meta", empty, empty, empty, empty, empty, empty,
+            "ignored_auto_increment_counter", 1)
+    csv_row(mut s, "meta", empty, empty, empty, empty, empty, empty,
+            "ignored_table_default_collation_without_text_columns",
+            1)
     csv_row(mut s, "meta", empty, empty, empty, empty, empty, empty,
             "inputs_complete", 1)
     csv_row(mut s, "meta", empty, empty, empty, empty, empty, empty,
@@ -4579,6 +5788,14 @@ fn build_csv(ctx: Ctx, tot: Totals) -> str {
                     ctx.tables[ti].db, ctx.tables[ti].name,
                     empty, empty, empty, empty,
                     ctx.tables[ti].skip_reason.clone(), 1)
+            csv_row(mut s, "skipped_table_row_counts_differ",
+                    ctx.tables[ti].db, ctx.tables[ti].name,
+                    empty, empty, empty, empty,
+                    ctx.tables[ti].skip_reason.clone(),
+                    if ctx.tables[ti].rows_old
+                        != ctx.tables[ti].rows_new {
+                        1
+                    } else { 0 })
         }
     }
     let fids = sorted_fks(ctx)
@@ -4586,45 +5803,155 @@ fn build_csv(ctx: Ctx, tot: Totals) -> str {
         let f = fids[k]
         let ct = ctx.fks[f].child_table
         let pt = ctx.fks[f].parent_table
-        if ctx.fks[f].schema_old && ctx.fks[f].schema_new
-            && ctx.fks[f].meta_old != ""
-            && ctx.fks[f].meta_new != ""
-            && ctx.fks[f].meta_old != ctx.fks[f].meta_new {
+        if fk_meta_changed(ctx, f) {
+            let metric = if ctx.fks[f].name_known_old
+                    && ctx.fks[f].name_known_new
+                    && !bytes_eq(ctx.fks[f].name_old,
+                                 ctx.fks[f].name_new) {
+                fk_metric_pair(ctx.fks[f].name_old,
+                               ctx.fks[f].name_known_old,
+                               ctx.fks[f].name_new,
+                               ctx.fks[f].name_known_new)
+            } else {
+                fk_metric(ctx.fks[f].name,
+                          ctx.fks[f].name_known)
+            }
             csv_row(mut s, "schema_fk_meta_changed",
                     ctx.tables[ct].db, ctx.tables[ct].name,
                     ctx.fks[f].child_col,
                     ctx.tables[pt].db, ctx.tables[pt].name,
-                    ctx.fks[f].parent_col, "present", 1)
+                    ctx.fks[f].parent_col, metric, 1)
+        }
+        if fk_is_renamed(ctx, f) {
+            csv_row(mut s, "schema_fk_renamed",
+                    ctx.tables[ct].db, ctx.tables[ct].name,
+                    ctx.fks[f].child_col,
+                    ctx.tables[pt].db, ctx.tables[pt].name,
+                    ctx.fks[f].parent_col,
+                    fk_metric_pair(ctx.fks[f].name_old,
+                                   ctx.fks[f].name_known_old,
+                                   ctx.fks[f].name_new,
+                                   ctx.fks[f].name_known_new),
+                    1)
         }
         if ctx.fks[f].schema_new && !ctx.fks[f].schema_old {
             csv_row(mut s, "schema_fk_added", ctx.tables[ct].db,
                     ctx.tables[ct].name, ctx.fks[f].child_col,
                     ctx.tables[pt].db, ctx.tables[pt].name,
-                    ctx.fks[f].parent_col, "present", 1)
+                    ctx.fks[f].parent_col,
+                    fk_metric(ctx.fks[f].name,
+                              ctx.fks[f].name_known), 1)
         }
         if ctx.fks[f].schema_old && !ctx.fks[f].schema_new {
             csv_row(mut s, "schema_fk_removed", ctx.tables[ct].db,
                     ctx.tables[ct].name, ctx.fks[f].child_col,
                     ctx.tables[pt].db, ctx.tables[pt].name,
-                    ctx.fks[f].parent_col, "present", 1)
+                    ctx.fks[f].parent_col,
+                    fk_metric(ctx.fks[f].name,
+                              ctx.fks[f].name_known), 1)
         }
     }
-    for k in 0..tids.len() {
-        let ti = tids[k]
-        let added = idx_diff_list(ctx.tables[ti].idx_old,
-                                  ctx.tables[ti].idx_new)
-        for j in 0..added.len() {
-            csv_row(mut s, "schema_index_added",
-                    ctx.tables[ti].db, ctx.tables[ti].name,
-                    empty, empty, empty, empty, "present", 1)
+    let (idx_added_list, idx_removed_list, idx_renamed_list) =
+        idx_pairing(ctx)
+    for j in 0..idx_added_list.len() {
+        let ti = idx_added_list[j].ti
+        csv_row(mut s, "schema_index_added",
+                ctx.tables[ti].db, ctx.tables[ti].name,
+                empty, empty, empty, empty, "present", 1)
+    }
+    for j in 0..idx_removed_list.len() {
+        let ti = idx_removed_list[j].ti
+        csv_row(mut s, "schema_index_removed",
+                ctx.tables[ti].db, ctx.tables[ti].name,
+                empty, empty, empty, empty, "present", 1)
+    }
+    for j in 0..idx_renamed_list.len() {
+        let ti = idx_renamed_list[j].ti
+        csv_row(mut s, "schema_index_renamed",
+                ctx.tables[ti].db, ctx.tables[ti].name,
+                empty, empty, empty, empty,
+                fk_metric_pair(idx_renamed_list[j].old_name,
+                               idx_renamed_list[j].old_named,
+                               idx_renamed_list[j].new_name,
+                               idx_renamed_list[j].new_named),
+                1)
+    }
+    // composite FK schema detail (Dots v4: CSV must carry
+    // the same composite FK change JSON does, not only a
+    // summary): child/parent column lists joined with '+',
+    // metric is the constraint name when named
+    let cfids = sorted_comp_fks(ctx)
+    for k in 0..cfids.len() {
+        let f = cfids[k]
+        let ct = ctx.comp_fks[f].child_table
+        let pt = ctx.comp_fks[f].parent_table
+        let child_cols = joined_names(ctx.comp_fks[f].child_cols)
+        let parent_cols =
+            joined_names(ctx.comp_fks[f].parent_cols)
+        let metric = fk_metric(ctx.comp_fks[f].name,
+                               ctx.comp_fks[f].name_known)
+        if comp_fk_meta_changed(ctx, f) {
+            let meta_metric = if ctx.comp_fks[f].name_known_old
+                    && ctx.comp_fks[f].name_known_new
+                    && !bytes_eq(ctx.comp_fks[f].name_old,
+                                 ctx.comp_fks[f].name_new) {
+                fk_metric_pair(ctx.comp_fks[f].name_old,
+                               ctx.comp_fks[f].name_known_old,
+                               ctx.comp_fks[f].name_new,
+                               ctx.comp_fks[f].name_known_new)
+            } else { metric.clone() }
+            csv_row(mut s, "schema_composite_fk_meta_changed",
+                    ctx.tables[ct].db, ctx.tables[ct].name,
+                    child_cols, ctx.tables[pt].db,
+                    ctx.tables[pt].name, parent_cols,
+                    meta_metric, 1)
         }
-        let removed = idx_diff_list(ctx.tables[ti].idx_new,
-                                    ctx.tables[ti].idx_old)
-        for j in 0..removed.len() {
-            csv_row(mut s, "schema_index_removed",
-                    ctx.tables[ti].db, ctx.tables[ti].name,
-                    empty, empty, empty, empty, "present", 1)
+        if comp_fk_is_renamed(ctx, f) {
+            csv_row(mut s, "schema_composite_fk_renamed",
+                    ctx.tables[ct].db, ctx.tables[ct].name,
+                    child_cols, ctx.tables[pt].db,
+                    ctx.tables[pt].name, parent_cols,
+                    fk_metric_pair(ctx.comp_fks[f].name_old,
+                                   ctx.comp_fks[f].name_known_old,
+                                   ctx.comp_fks[f].name_new,
+                                   ctx.comp_fks[f].name_known_new),
+                    1)
         }
+        if ctx.comp_fks[f].schema_new
+            && !ctx.comp_fks[f].schema_old {
+            csv_row(mut s, "schema_composite_fk_added",
+                    ctx.tables[ct].db, ctx.tables[ct].name,
+                    child_cols, ctx.tables[pt].db,
+                    ctx.tables[pt].name, parent_cols,
+                    metric.clone(), 1)
+        }
+        if ctx.comp_fks[f].schema_old
+            && !ctx.comp_fks[f].schema_new {
+            csv_row(mut s, "schema_composite_fk_removed",
+                    ctx.tables[ct].db, ctx.tables[ct].name,
+                    child_cols, ctx.tables[pt].db,
+                    ctx.tables[pt].name, parent_cols,
+                    metric.clone(), 1)
+        }
+    }
+    let sids = sorted_skipped_items(ctx)
+    for k in 0..sids.len() {
+        let i = sids[k]
+        csv_row(mut s, "skipped_item", ctx.skipped_items[i].db,
+                ctx.skipped_items[i].name, empty, empty, empty,
+                empty, ctx.skipped_items[i].reason.clone(), 1)
+        csv_row(mut s, "skipped_item_present_old",
+                ctx.skipped_items[i].db,
+                ctx.skipped_items[i].name, empty, empty, empty,
+                empty, ctx.skipped_items[i].reason.clone(),
+                if ctx.skipped_items[i].present_old { 1 }
+                else { 0 })
+        csv_row(mut s, "skipped_item_present_new",
+                ctx.skipped_items[i].db,
+                ctx.skipped_items[i].name, empty, empty, empty,
+                empty, ctx.skipped_items[i].reason.clone(),
+                if ctx.skipped_items[i].present_new { 1 }
+                else { 0 })
     }
     for k in 0..fids.len() {
         let f = fids[k]
@@ -4657,7 +5984,7 @@ fn build_csv(ctx: Ctx, tot: Totals) -> str {
 // ---------- entry ----------
 
 fn usage() -> str {
-    "usage: delta [--config CONFIG] [--csv] [--strict] [--db NAME | --db-map OLD=NEW ...] [--chunk-rows N] [--work-dir DIR] [--disk-budget BYTES] OLD.snap NEW.snap\ninputs are blood-mask --snapshot v4 streams (legacy v3 accepted incomplete), parser pinned to blood-mask/9; truncated or other-parser streams refuse; receipt verification is stream self-consistency only (input_sha256 not verified against the dump, not a signature)\nschema comparison is modeled-only with per-table unmodeled presence (CHECK/generated/comments/ON UPDATE/table options/partitioning): presence makes complete=false, full_schema_unknown=true and identical=false (identical_modeled states the modelled verdict); --strict refuses unmodeled/skipped/legacy instead of reporting\nan odd table with no usable key (no PK, no UNIQUE NOT NULL, no config key), duplicate/null key or partial row is skipped: good tables counted, complete=false, never exit 0\n--db NAME canonicalises a single-database pair to NAME; --db-map OLD=NEW (repeatable, or config db OLD=NEW) renames the old snapshot's database OLD to NEW; config key/fk names are post-map\nconfig is an override only (schema carries PK/FKs/indexes); it declares:\n  key db.table col1,col2\n  fk db.child.col db.parent.col\n  db OLD=NEW\nkeys are compared by canonical typed bytes (no collation); output: counts + schema names/types only, never values; JSON default, --csv for CSV\nexit: 0 identical and complete, 1 differences or incomplete, 2 refusal/usage\n"
+    "usage: delta [--config CONFIG] [--csv] [--strict] [--db NAME | --db-map OLD=NEW ...] [--chunk-rows N] [--work-dir DIR] [--disk-budget BYTES] OLD.snap NEW.snap\ninputs are blood-mask --snapshot v4 streams (legacy v3 accepted incomplete), parser pinned to blood-mask/9; truncated or other-parser streams refuse; receipt verification is stream self-consistency only (input_sha256 not verified against the dump, not a signature)\nschema comparison is modeled-only with per-table unmodeled presence (CHECK/generated/comments/ON UPDATE/table options/partitioning/unsupported_charset): presence makes complete=false, full_schema_unknown=true and identical=false; identical_modeled is false whenever a table/item was skipped (not proven identical); the AUTO_INCREMENT counter and a table default collation with no text columns are ignored and named as schema_ignored; --strict refuses unmodeled/skipped/legacy instead of reporting\nan odd table (no usable key, duplicate/null key, partial row, oversized value) is skipped and a view/trigger is a named skipped item: good tables counted, complete=false, never exit 0\n--db NAME canonicalises a single-database pair to NAME; --db-map OLD=NEW (repeatable, or config db OLD=NEW) renames the old snapshot's database OLD to NEW only and refuses if OLD is not in the old snapshot (present only in the new snapshot, or in neither) or if the rename would merge databases (two old databases to one NEW, or NEW still present unrenamed in the old snapshot; a swap A<->B is fine); config key/fk names are post-map\nconfig is an override only (schema carries PK/FKs/indexes); it declares:\n  key db.table col1,col2\n  fk db.child.col db.parent.col\n  db OLD=NEW\nkeys are compared by canonical typed bytes (no collation); FK identity is endpoint + constraint name (duplicate unnamed constraints over one endpoint are unsupported), but a name-only FK change at the same endpoints/rules pairs as one foreign_keys_renamed entry (composite: composite_foreign_keys_renamed), a name+rule change is one meta change naming both constraints, and a name-only index change pairs as one indexes_renamed (index_renamed) entry; a rename alone is still a schema difference, never identical; output: counts + schema names/types only, never values; JSON default, --csv for CSV (composite FK detail rows included)\nexit: 0 identical and complete, 1 differences or incomplete, 2 refusal/usage\n"
 }
 
 fn parse_u64_arg(s: str) -> (bool, u64) {
@@ -4777,6 +6104,8 @@ fn run(args: Vec<str>) -> u8
     let old_path = positional[0].clone()
     let new_path = positional[1].clone()
     let ctx = Ctx { tables: [], cols: [], fks: [], comp_fks: [],
+                    skipped_items: [], db_seen_old: [],
+                    db_seen_new: [],
                     err: false, err_msg: "", work: "",
                     counter: 0, chunk_rows: chunk_rows,
                     disk_budget: 0, disk_estimate: 0,
@@ -4841,6 +6170,7 @@ fn run(args: Vec<str>) -> u8
             "error: --db NAME with db map in config (closed; use one renaming form)")
         return 2
     }
+    }
     for a in 0..ctx.db_maps.len() {
         for b in a + 1..ctx.db_maps.len() {
             if bytes_eq(ctx.db_maps[a].old, ctx.db_maps[b].old) {
@@ -4848,8 +6178,12 @@ fn run(args: Vec<str>) -> u8
                     "error: duplicate db map for a database (closed)")
                 return 2
             }
+            if bytes_eq(ctx.db_maps[a].new, ctx.db_maps[b].new) {
+                std.sys.Stdio.eprintln(
+                    "error: db map collision: two old databases renamed to the same database (closed; renaming is not merging)")
+                return 2
+            }
         }
-    }
     }
     // private 0700 work directory (spill holds original values)
     let work_dir = work_arg.clone()
@@ -4894,8 +6228,26 @@ fn run(args: Vec<str>) -> u8
     let code: u8 = 2
     // both streams are receipt-verified and both schemas known
     // before any assembly or comparison commits
-    if ingest(mut ctx, old_path.clone(), false, mut old_sorter)
-        && ingest(mut ctx, new_path.clone(), true, mut new_sorter)
+    let ingested = ingest(mut ctx, old_path.clone(), false,
+                          mut old_sorter)
+        && ingest(mut ctx, new_path.clone(), true,
+                  mut new_sorter)
+    if !ingested && ctx.db_maps.len() > 0 {
+        // a db-map collision can surface during ingest as a
+        // merged-table receipt error; if the maps themselves
+        // are invalid, that is the refusal to report
+        let saved_err = ctx.err_msg.clone()
+        ctx.err = false
+        ctx.err_msg = ""
+        if validate_db_maps(mut ctx) {
+            ctx.err = true
+            ctx.err_msg = saved_err
+        }
+    }
+    if ingested
+        && validate_db_maps(mut ctx)
+        && pair_fk_renames(mut ctx)
+        && pair_comp_fk_renames(mut ctx)
         && resolve_keys(mut ctx)
         && assemble_snapshot(mut ctx, false, mut old_runs,
                              mut old_sorter)

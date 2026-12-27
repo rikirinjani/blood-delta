@@ -1,7 +1,16 @@
 # blood-delta
 
 Bounded-memory semantic comparison of two database snapshots, in
-Blood 0.0.22. Local only; not published.
+Blood 0.0.22. Local only; not published. This is Delta v6; the
+stream format remains v4, with the v5 `!skip` line and
+`unsupported_charset` extras token described below.
+
+Delta is **not faster** than a plain dump differ: on the
+6,000,000-row pair measured in v4 the whole pipeline took
+56 s where sql-splitter took 11 s on the same pair. Its
+strength is schema detail, exact bytes, and few false
+changes — modelled schema, receipt-sealed streams, and
+canonical typed equality — not speed.
 
 **Design decision:** the inputs are two blood-mask `--snapshot`
 streams (v4; legacy v3 accepted as incomplete, parser pinned to
@@ -33,33 +42,46 @@ python3 bench6m.py         # 6M rows/table end-to-end benchmark
 ```
 
 Exit codes: **0** identical **and complete**, **1** differences
-or incomplete (unmodeled schema presence, a skipped table/FK, or
-a legacy v3 stream), **2** refusal/usage/incomplete input
+or incomplete (unmodeled schema presence, a skipped table/FK/item,
+or a legacy v3 stream), **2** refusal/usage/incomplete input
 (nothing on stdout). FK orphans are reported for both snapshots
 but do not by themselves make two identical snapshots
 "different" — identical snapshots with orphans exit 0.
 Comparing a stream with itself (same path both sides) is
 legitimate and reports identical, unless it carries unmodeled
-presence or a skipped table, in which case it exits 1 with
-`identical_modeled: true, complete: false`.
+presence or a skipped table/item, in which case it exits 1 and
+`complete: false`. Unmodeled presence alone can still leave
+`identical_modeled: true`; a skipped table/item cannot (below).
 
 ## Completeness: identical vs identical_modeled
 
 Schema comparison is modeled, with **per-table unmodeled
 presence**. The stream's `extras` field carries `engine=<name>`
 plus presence tokens for CHECK constraints, generated columns,
-column comments, ON UPDATE, table options, table comment, and
-partitioning. Presence only: contents are not compared. Any
-such table (either side), a skipped table/FK, or a legacy v3
-stream (presence unknown) makes the report
-`complete: false` and `full_schema_unknown: true` (the latter
-only for unmodeled/unknown schema), `identical: false`, exit 1
-— even when rows and modelled schema match
-(`identical_modeled: true` states that verdict). A CHECK-only
-change is therefore never an unqualified identical.
-`--strict` refuses exit 2 instead of reporting, naming the
-table and feature/reason. Presence added/removed between sides
-is also a modelled diff (`schema.unmodeled_added/removed`).
+column comments, ON UPDATE, table options, table comment,
+partitioning, and `unsupported_charset`. Presence only: contents
+are not compared. Any such table (either side), a skipped
+table/FK/item, or a legacy v3 stream (presence unknown) makes
+the report `complete: false`, `identical: false`, exit 1;
+`full_schema_unknown: true` is set for unmodeled/unknown schema
+(including a skipped view/trigger). A CHECK-only change is
+therefore never an unqualified identical. `--strict` refuses
+exit 2 instead of reporting, naming the table/item and
+feature/reason. Presence added/removed between sides is also a
+modelled diff (`schema.unmodeled_added/removed`).
+
+`identical_modeled` is **false whenever any table or named item
+was skipped**, in JSON and CSV, even if the receipt row counts
+match or the same stream is compared with itself: skipped rows
+and definitions were not compared, so modelled identity is not
+proven. It can remain true for unmodeled presence alone when
+nothing was skipped. The changed `AUTO_INCREMENT` counter and a
+changed table default collation on a table without text columns
+are ignored by choice; every report names that choice as
+`schema_ignored: ["auto_increment_counter",
+"table_default_collation_without_text_columns"]` (CSV meta rows
+`ignored_auto_increment_counter` and
+`ignored_table_default_collation_without_text_columns`).
 
 ## Keys, odd tables
 
@@ -77,15 +99,35 @@ complete.
 A table that cannot be matched — rows on both sides with no
 usable key (`no_key`), duplicate key, NULL/DEFAULT key,
 missing key column, partial row, duplicate column, oversized
-row/value, or a malformed value — is **skipped**: good tables
-are still counted, the skipped table's counts are zeroed and
-its `rows_old`/`rows_new` are the receipt counts,
-`skipped_tables` lists db/table/reason/rows,
-`complete: false`, `identical: false`, never exit 0.
+row/value, a malformed value, or an `unsupported_charset`
+(utf8mb3/latin1 table or column charset/collation) — is
+**skipped**: good tables are still counted, the skipped table's
+counts are zeroed and its `rows_old`/`rows_new` are the receipt
+counts, `skipped_tables` lists db/table/reason/rows plus
+`row_counts_differ` and, when the receipt counts differ, the
+note `receipt row counts differ: rows provably differ, contents
+not compared`. CSV carries a `skipped_table_row_counts_differ`
+row. A skipped table makes `complete: false`,
+`identical: false`, `identical_modeled: false`, never exit 0.
 `--strict` refuses. A DEFAULT/missing FK child or parent value
 skips only that FK (`foreign_keys[].skipped`, orphan counts
 zeroed/unknown), not the table. Structural corruption still
 refuses the whole run (below).
+
+Views and triggers are named skipped items, not refusals:
+Mask's snapshot producer emits `!skip` for a plain or
+mysqldump conditional-comment view and for a plain,
+`DEFINER=...`, or `DELIMITER`-wrapped trigger. Delta reports
+`skipped_items` with db/name/reason (`view`/`trigger`) and
+`present_old`/`present_new`, counts the good tables, and exits
+1 with `complete: false`, `full_schema_unknown: true`,
+`identical: false`, and `identical_modeled: false`. No view or
+trigger definition/body literal is emitted. Partitioning
+(plain or MySQL `/*!50100 PARTITION BY ... */`) is
+unmodeled presence on the table. These allowances are
+snapshot-only: Mask mask/values modes still refuse
+views/triggers and utf8mb3/latin1, and other charsets still
+refuse in snapshot mode too.
 
 `--config` is an override only: declare a key for a table with
 no PK/unique fallback, override the comparison key when the PK
@@ -110,7 +152,18 @@ Config names are post-rename (see below).
 database OLD to NEW in the **old** snapshot only — schema, FK
 parents, drops, receipt rows, and values — so a renamed
 database compares against the new snapshot's NEW. Duplicate
-OLD, OLD=NEW, and combining with `--db` refuse.
+OLD, OLD=NEW, and combining with `--db` refuse. Because the
+map applies to the old snapshot only, an OLD name that is
+not in the **old** snapshot — present only in the new
+snapshot, or in neither — is unused/misleading and refuses
+exit 2 (wrong `--db-map`/stream pairing), for both
+`--db-map` and config `db OLD=NEW`. Renaming is not
+merging: two old databases renamed to one NEW, or a NEW
+still present unrenamed in the old snapshot, refuse as a
+collision. A swap (`--db-map a=b --db-map b=a`) or a chain
+(`a=b`, `b=c`) is fine: each old name is mapped once by its
+original spelling, never transitively, and FK parent
+references follow the same mapping.
 `--db NAME` canonicalises a single-database pair to NAME (each
 side must carry at most one database; a second distinct
 database on a side refuses and suggests `--db-map`). Mask has
@@ -129,6 +182,7 @@ applies, whichever hits first. Output bytes do not change.
 !blood-delta-stream<TAB>4<TAB>blood-mask<TAB>9
 !schema<TAB>db_hex<TAB>table_hex<TAB>cols<TAB>pk<TAB>fks<TAB>indexes<TAB>extras
 !drop<TAB>db_hex<TAB>table_hex
+!skip<TAB>db_hex<TAB>name_hex<TAB>view|trigger
 db_hex<TAB>table_hex<TAB>column_hex<TAB>row<TAB>kind<TAB>value_hex
 !receipt<TAB>4<TAB>parser=blood-mask/9<TAB>input_sha256=...<TAB>stream_sha256=...<TAB>records=N<TAB>tables=T<TAB>rows=dbhex.tablehex:N,...
 ```
@@ -155,9 +209,33 @@ another parser or version (including v2) refuses exit 2.
   multi-pair group is one composite FK), each group optionally
   prefixed `hex(meta)#` where meta is
   `name_hex|on_delete|on_update|match` — FK constraint name
-  and actions are modelled (`foreign_key_meta_changed`;
-  absent meta on one side is unknown, not a diff; Mask
-  normalises absent/RESTRICT/NO ACTION alike).
+  and actions are modelled (`foreign_key_meta_changed` /
+  `composite_foreign_key_meta_changed`; absent meta on one
+  side is unknown, not a diff; Mask normalises
+  absent/RESTRICT/NO ACTION alike). **FK identity is endpoint
+  columns plus constraint name**, for single-column and
+  composite FKs: two named constraints over identical endpoint
+  columns are two FKs, and an action change under the same
+  name is meta-changed for that constraint only. A name-only
+  change at the same endpoints and rules — a server
+  renumbering `c2_ibfk_1` to `c2_ibfk_3` — is not a lost plus
+  a gained relation: old-only and new-only constraints at one
+  endpoint pair up (equal names first, then equal
+  ON DELETE/ON UPDATE rule, then sorted name) and report one
+  `foreign_keys_renamed` entry (`composite_foreign_keys_renamed`
+  for composite) carrying both names; a rename alone still
+  makes the schemas differ (`identical: false`, exit 1), and
+  orphan counts are counted once for the paired constraint.
+  A name change together with a rule change is one
+  meta-changed entry naming both constraints, not an added
+  plus a removed one; only constraints left unpaired are
+  added/removed (two keys over the same columns old, one
+  new: exactly one removed). Duplicate **unnamed**
+  constraints over one endpoint are explicitly unsupported and
+  refuse exit 2. A legacy/config FK with unknown name matches
+  by endpoint and adopts the known schema name. Orphan counts
+  are per constraint, so duplicate named FKs can each count
+  the same orphan child.
 - `extras` is `-` or comma tokens: `engine=<name>` (modelled,
   `engines_changed`; absent on one side is unknown, not a
   diff; Mask reads absent ENGINE as innodb) plus the
@@ -192,8 +270,15 @@ another parser or version (including v2) refuses exit 2.
   part as `expr:sha256:...`), `using=<type>`, `invisible`,
   and other index options as `options=sha256:...`. Indexes
   diff as a multiset: reordering is not a change, adding a
-  duplicate is. Inline `UNIQUE` and table-level unnamed
-  `UNIQUE KEY` canonicalise alike.
+  duplicate is. A name-only index change — same kind and
+  definition (key parts, prefix, direction, `using`,
+  visibility, options) under a new index name — pairs
+  analogously as one `indexes_renamed` (`index_renamed`)
+  entry with both names and both descriptors, in JSON and
+  as a `schema_index_renamed` CSV row; it still makes the
+  schemas differ (`identical: false`), and only unpaired
+  indexes are added/removed. Inline `UNIQUE` and table-level
+  unnamed `UNIQUE KEY` canonicalise alike.
 - Value `kind` is `string`, `bytes`, `number`, `bool`, `null`,
   or `default` (see typed equality below).
 - The `!receipt` is the final line and seals the stream:
@@ -240,11 +325,22 @@ value-equality statement, and both parser identifiers, plus:
   `columns_added`, `columns_removed`, `columns_changed`,
   `keys_changed`, `foreign_keys_added`/`foreign_keys_removed`,
   `composite_foreign_keys_added`/`composite_foreign_keys_removed`,
+  `foreign_keys_renamed`/`composite_foreign_keys_renamed`
+  (both constraint names, `constraint_old`/`constraint_new`),
   `column_order_changed`, `unmodeled_added`/`unmodeled_removed`,
   `engines_changed`, `foreign_key_meta_changed`,
-  `composite_foreign_key_meta_changed`,
-  `indexes_added`/`indexes_removed`;
-- `skipped_tables` (db, table, reason, receipt rows);
+  `composite_foreign_key_meta_changed` (also naming both
+  constraints when the name changed with the rule),
+  `indexes_added`/`indexes_removed`/`indexes_renamed`
+  (both index names and descriptors);
+- `skipped_tables` (db, table, reason, receipt rows,
+  `row_counts_differ`, `note`) and `skipped_items` (db, name,
+  reason, `present_old`, `present_new`); totals include both
+  skipped counts;
+- FK schema/`foreign_keys[]` entries carry `constraint`
+  (the constraint name, or `null` when unnamed/unknown);
+  `foreign_keys[]` and meta-changed entries also carry
+  `constraint_old`/`constraint_new`;
 - per single-column FK: `orphans_old`, `orphans_new`,
   `child_nonnull_old`, `child_nonnull_new`, `present_old`,
   `present_new`, `skipped`. A NULL child is not an orphan;
@@ -254,13 +350,27 @@ value-equality statement, and both parser identifiers, plus:
 - totals (orphans of skipped FKs excluded, zeroed).
 
 CSV carries the same counts plus meta rows (including
-`stream_version`, `strict`) and total rows for
-`identical_modeled`, `complete`, `full_schema_unknown`,
-`skipped_tables`, per-table `skipped`, `schema_unmodeled_old`/
+`stream_version`, `strict`, and the two `ignored_*` rows) and
+total rows for `identical_modeled`, `complete`,
+`full_schema_unknown`, `skipped_tables`, `skipped_items`,
+per-table `skipped`, `schema_unmodeled_old`/
 `schema_unmodeled_new`, `schema_column_order_changed`,
-`schema_engine_changed`, `schema_fk_meta_changed`, and
-`skipped_table` rows; it does not carry type/index descriptor
-strings — JSON is authoritative for descriptors.
+`schema_engine_changed`, `schema_fk_meta_changed`,
+`schema_fk_renamed` (metric `old->new`),
+`schema_index_renamed` (metric `old->new`), `skipped_table`,
+`skipped_table_row_counts_differ`, and
+`skipped_item`/`skipped_item_present_old`/
+`skipped_item_present_new` rows. Composite FK schema changes
+have actionable detail rows too —
+`schema_composite_fk_added`, `schema_composite_fk_removed`,
+`schema_composite_fk_renamed`, and
+`schema_composite_fk_meta_changed` — with child/parent
+columns joined by `+` (for example `x+y` → `a+b`) and the
+constraint name as the metric when named (single-column FK
+detail rows use the constraint name the same way), so a
+composite-FK-only name or `ON DELETE` change is visible in
+CSV, not just in the summary. CSV does not carry type/index
+descriptor strings — JSON is authoritative for descriptors.
 
 A matched row is `changed` when a column present in **both**
 schemas differs. A column present in only one schema is a
@@ -292,6 +402,10 @@ Equality is typed and canonical, never textual and never float:
   collation semantics anywhere.
 
 Delta compares two snapshots; it does **not** check Mask.
+This is **typed-literal equality, not server-equivalent**
+coercion: it compares the typed literals Mask emitted under
+the canonical rules above, not every conversion a MySQL/
+MariaDB server might apply when storing or comparing values.
 
 ## How it stays bounded
 
@@ -352,17 +466,42 @@ content. Odd-table data problems skip instead (above).
   are unknown (reported zero with `skipped: true`).
 - Composite FKs are descriptor-diff only, no orphan check.
 - Mask still refuses some producer shapes (e.g. `CREATE TABLE
-  LIKE` / `AS SELECT`, dropping a table with rows in snapshot
-  mode); those dumps produce no stream rather than a partial
-  one. Absent ENGINE reads as innodb; an FK constraint name is
-  compared as spelled.
+  LIKE` / `AS SELECT`, routines/events, charsets other than
+  the modelled set plus snapshot-skipped utf8mb3/latin1, and
+  dropping a table with rows in snapshot mode); those dumps
+  produce no stream rather than a partial one. Absent ENGINE
+  reads as innodb; an FK constraint name is compared as
+  spelled. View/trigger definitions, partitioning contents,
+  and utf8mb3/latin1 table contents are not compared.
 - Caps: 1024 tables, 65536 columns total (4096/table), 128 FKs,
   1024 indexes/table, 32 key columns, 1024-byte names,
   8192-byte type descriptors, 64 KiB index descriptors,
-  256 KiB canonical value (over that, the table skips if the
-  line fits the 600000-byte line cap; beyond the line cap the
-  run refuses), 384 KiB row record, 1 MiB config, 8192-byte
-  number text, |exponent| <= 1,000,000. It never truncates.
+  256 KiB canonical value, 384 KiB row record, 1 MiB config,
+  8192-byte number text, |exponent| <= 1,000,000. It never
+  truncates. An over-long **value** line no longer refuses
+  merely for crossing the 600000-byte line cap: Delta drains
+  the whole line, hashes every byte for receipt verification,
+  marks that table `value_too_large` skipped, counts the good
+  tables, and issues the report (exit 1). Every drained byte
+  is hashed, so a corrupted byte past the former line cap
+  with the original receipt refuses (empty stdout) even when
+  a valid-looking good-table record follows the long line;
+  with a correct receipt only the affected table is skipped
+  and the good table is compared. A truncated drained
+  line, a malformed overlong prefix, or an extra field still
+  refuses, as do over-long control/schema lines.
+- Speed/compact stream: **deferred, not taken in v6**
+  (correctness first; no cheap win was taken). Delta is not
+  faster than a plain dump differ and does not claim to be:
+  Duet's v4 measurement on the same 6,000,000-row
+  pair/machine/hour was a compare-step regression from 25 s
+  (v3) to 30 s and 34 s (v4), whole pipeline 56 s against
+  sql-splitter's 11 s on that pair, 25 MiB, 5.5 GB disk,
+  exact, with the stream still about 6x the dump there and
+  25x for short numbers. The strength on offer is schema
+  detail, exact bytes, and few false changes.
+  Table/column numbers instead of repeated hex names would
+  help time/disk most; that rewrite is future work.
 - `default` is its own value kind: two DEFAULTs compare equal,
   DEFAULT vs anything else differs; DEFAULT in a key skips the
   table, DEFAULT in an FK skips the FK.

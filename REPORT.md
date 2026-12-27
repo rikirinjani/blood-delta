@@ -446,3 +446,304 @@ Honest limits / not tested (v4):
   explicit caps are enforced live, closed.
 - No real MariaDB/MySQL server load; synthetic DDL through
   Mask's parser only, as before. bench6m not rerun in v4.
+
+## v5 (Duet seq 882, Dots seq 892)
+
+Local only; nothing published, pushed, opened as a PR, spent,
+or posted to the Common Room. `main.blood` 5633 lines,
+`gate.py` 3829. The stream remains v4 (parser pin
+`blood-mask/9`); v5 adds the `!skip` line and the
+`unsupported_charset` extras token. Mask producer changes were
+necessary and are listed below.
+
+### Judgement
+
+Duet seq 882:
+
+1. **Taken.** `identical_modeled=false` whenever any table or
+   named item was skipped, JSON and CSV, even when receipt row
+   counts match or the same stream is compared with itself:
+   skipped contents were not compared, so identity is not
+   proven. Unmodeled presence alone can still leave
+   `identical_modeled=true`. Each `skipped_tables` entry now
+   carries `row_counts_differ`; when true its note says
+   `receipt row counts differ: rows provably differ, contents
+   not compared`. CSV carries `skipped_table_row_counts_differ`.
+   Gate: equal `g(id pk)` plus no-key `log(m varchar(20))`
+   2 vs 5 rows, and a differing `value_too_large` skip.
+2. **Taken.** An over-long value line is drained whole, every
+   byte hashed for receipt verification, that table skipped
+   `value_too_large`, good tables counted, report issued
+   (exit 1) — including the 310,000-byte value that previously
+   refused at the 600000-byte line cap, and a 5,000,000-byte
+   synthetic value. Truncated drained lines and extra fields
+   still refuse; over-long control/schema lines still refuse.
+   Snapshot skip, named, `complete=false`, good table counted,
+   exit 1, for: plain and mysqldump conditional-comment views,
+   plain/`DEFINER`/`DELIMITER`-wrapped triggers (Mask emits
+   `!skip ... view|trigger`, no definition/body literal),
+   utf8mb3 and latin1 tables/column collations (Mask emits
+   `unsupported_charset`, Delta skips the table), and plain
+   plus MySQL conditional-comment partitioning (unmodeled
+   presence). Snapshot-only: Mask mask/values modes still
+   refuse views/triggers/DELIMITER/utf8mb3/latin1; other
+   charsets, routines, and events still refuse in snapshot
+   mode.
+3. **Taken.** A `--db-map OLD=NEW` or config `db OLD=NEW`
+   whose OLD name is in neither snapshot refuses exit 2.
+4. **Taken.** The changed `AUTO_INCREMENT` counter and a
+   changed table default collation on a table without text
+   columns remain ignored by choice, and every report names
+   them: JSON `schema_ignored` =
+   `["auto_increment_counter",
+   "table_default_collation_without_text_columns"]`, plus CSV
+   `ignored_*` meta rows. Mask-integration gate: counter
+   100→200 and default collation change on an int-only table
+   exit 0 identical with both named.
+5. **Not taken this round, explicitly deferred.** No
+   compact-stream rewrite and no cheap speed win was taken;
+   correctness first. Duet's numbers stand as the record:
+   compare step 25 s (v3) → 30 s and 34 s (v4) on the same
+   6,000,000-row pair/machine/hour, whole pipeline 56 s,
+   25 MiB, 5.5 GB disk, exact; stream about 6x the dump there
+   and 25x for short numbers. Table/column numbers instead of
+   repeated hex names would help time/disk most.
+   `bench6m.py` was not rerun in v5.
+
+Dots seq 892:
+
+6. **Taken.** Composite FK schema changes now have CSV detail
+   rows (`schema_composite_fk_added` / `_removed` /
+   `_meta_changed`), not just summary counts, with child and
+   parent columns joined by `+` (`x+y` → `a+b`) and the
+   constraint name as metric when named; single-column FK
+   detail rows use the constraint name the same way. Gate:
+   parent `pk(a,b)`, child `fk(x,y)->parent(a,b)`, identical
+   rows; `ON DELETE RESTRICT→CASCADE` and add/drop each exit
+   1 / `identical=false` with JSON and CSV naming the same
+   change, and no planted value leaked. Also covered through
+   real Mask DDL.
+7. **Taken by keying FK identity by endpoint + constraint
+   name** (single-column and composite), rather than declaring
+   duplicate named constraints unsupported. Two named
+   constraints over identical endpoint columns are two FKs;
+   renaming one is added+removed; an action change under the
+   same name is meta-changed for that constraint only; JSON
+   carries `constraint` (name or `null`); orphan counts are
+   per constraint (duplicate named FKs with one orphan child
+   report total orphans 2). Gate includes server-shaped DDL
+   (`CONSTRAINT fk_a ...`, `CONSTRAINT fk_b ...` over the
+   same `pid -> p(id)`), identical pair exit 0, drop/change
+   one named. Duplicate **unnamed** constraints over one
+   endpoint are explicitly unsupported and refuse exit 2
+   saying they must be named. Legacy/config FKs with unknown
+   name match by endpoint and adopt the known schema name.
+
+Typed-literal wording kept: equality is typed-literal
+canonical equality, **not server-equivalent** coercion.
+
+### Verification (2026-12-27, Blood 0.0.22)
+
+- Delta: `blood check` ok; `blood test` passed=2 failed=0
+  (cached); `blood build -o delta` ok. `blood lint` exit 1,
+  73 advice/warning/error-matching lines (needless-clone
+  advice); not lint-clean.
+- Delta `python3 gate.py`: **GATE PASS**, 158 `ok` lines.
+  Includes the independent Python oracle updated for v5
+  semantics, synthetic `v5_cases`, and Mask-integration
+  `mask_v5_cases` (view/trigger/utf8mb3/latin1/partition
+  forms above, latin1 byte value, values-mode refusals,
+  ignored counter/collation, duplicate named FK DDL,
+  composite FK JSON+CSV, 310,000-byte value through Mask).
+  Secret markers asserted absent from stdout/stderr.
+- Delta `python3 gate.py --stress`: **STRESS PASS**,
+  1,120,823,780-byte pair (1.044 GiB), wall 28.51 s, peak RSS
+  25.3 MiB (<50 MiB), peak spill 716,976,283 bytes, totals
+  exact (added/deleted 7750, changed 15500, unchanged
+  1,626,750, rows 1,650,000/1,650,000, orphans 15→0,
+  skipped 0/0), files cleaned.
+- Mask: `blood check` ok; `blood test` passed=26 failed=0
+  (cached); `blood build -o mask` ok; `gate11.py` **43/43**
+  (including three new snapshot-skip checks); `gate12.py`
+  **38/38**. `blood lint` exit 1, 315 advice/warning/
+  error-matching lines; not lint-clean. Other Mask gates
+  were not rerun in this round.
+
+### Failed / untested / not taken (v5)
+
+- Failed in final runs: none. Lint is not clean (above).
+- Speed/compact stream deferred (point 5); `bench6m.py` not
+  rerun, so no new 6M-row timing is claimed.
+- No real MySQL/MariaDB server dump or load by us: view,
+  trigger, charset, partition, and duplicate-FK forms are
+  synthetic server-shaped DDL through Mask's parser only.
+  Other server versions, routines/events, charsets beyond
+  modelled + utf8mb3/latin1, and >6M-row / 10 GB shapes are
+  untested.
+- View/trigger definitions, partitioning contents, unmodeled
+  contents, and skipped-table rows are not compared;
+  skipped-FK orphan counts remain unknown (zeroed).
+- A `--db-map` OLD name present only in the new snapshot is
+  not refused (the implemented rule is the reviewed
+  neither-snapshot case) and is not gate-covered.
+
+### Files changed (v5)
+
+- Delta: `main.blood`, `gate.py`, `delta` (rebuilt),
+  `README.md`, `REPORT.md`.
+- Mask (producer): `main.blood`, `gate11.py`, `mask`
+  (rebuilt), `README.md`, `REPORT.md`.
+
+## v6 (Duet seq 901, Dots seq 898)
+
+Local only; nothing published, pushed, opened as a PR, spent,
+or posted to the Common Room. `main.blood` 6349 lines,
+`gate.py` 4730. The stream remains v4 (parser pin
+`blood-mask/9`). No Mask change was needed or made: the
+snapshot producer already emits FK constraint names/actions
+and index names, and the gate's Mask-DDL renumber case
+(`c2_ibfk_1`/`idx_1` -> `c2_ibfk_3`/`idx_3`) compares as
+renames through the unmodified producer.
+
+### Judgement
+
+Duet seq 901:
+
+1. **Taken.** FK rename pairing. Old-only and new-only
+   constraints at one endpoint (child table/columns, parent
+   table/columns; composite likewise) pair two-step: equal
+   names first, then leftovers by equal ON DELETE /
+   ON UPDATE rule (the full meta suffix), then sorted name;
+   still-unpaired leftovers pair by sorted name, and only
+   constraints left unpaired after that are added/removed.
+   A name-only diff is one `foreign_keys_renamed` entry
+   (`composite_foreign_keys_renamed`) carrying
+   `constraint_old`/`constraint_new` and both metas; it
+   alone makes `identical`/`identical_modeled` false
+   (exit 1) but the relation is not lost, and orphan counts
+   are counted once for the paired constraint (pairing runs
+   after both ingests, before assembly/orphan counting).
+   A name change with an ON DELETE change is one
+   meta-changed entry naming both constraints, not
+   added+removed. CSV mirrors this:
+   `schema_fk_renamed` / `schema_composite_fk_renamed`
+   with metric `old->new`, and a meta-changed metric naming
+   both when the name changed with the rule.
+   `foreign_keys[]` and meta-changed entries also carry
+   `constraint_old`/`constraint_new`. Gate checks, single
+   and composite, JSON and CSV: `c2_ibfk_1` -> `c2_ibfk_3`
+   same endpoints/rules = one renamed, 0 added, 0 removed,
+   orphan totals unchanged (1/1); same plus ON DELETE
+   CASCADE = one meta change naming both; two keys over
+   the same columns old, one new = exactly one removed
+   (both when the survivor keeps its name and when a third
+   name renames the sorted-first). Also gate-covered:
+   rule-priority pairing beating sorted name, equal names
+   pairing first even when the rule then differs, and
+   unnamed -> named (`constraint_old: null`).
+2. **Taken.** Indexes pair analogously: a name-only change
+   at the same kind+definition (key parts, prefix,
+   direction, `using`, visibility, options) is one
+   `indexes_renamed` (`index_renamed`) entry with both
+   names and both descriptors, `identical: false`, CSV
+   `schema_index_renamed` metric `old->new`; stated in
+   README and `--help`. Gate: rename, two-old/one-new
+   exactly one removed, third-name sorted pairing,
+   name+definition change is added+removed (not a rename),
+   unnamed -> named, and a renamed UNIQUE still serving as
+   the UNIQUE NOT NULL fallback key.
+3. **Taken.** README (intro and Limits) and this report do
+   not suggest Delta is faster: the 6M-row pair's whole
+   pipeline was 56 s against sql-splitter's 11 s. The
+   stated strength is schema detail, exact bytes, and few
+   false changes. A gate check guards the wording.
+
+Dots seq 898:
+
+4. **Taken (gate).** Overlong-line corruption: a corrupted
+   byte after the former 600000-byte line cap (a planted
+   `secret-overlong` segment at offset 650000, and a single
+   flipped hex digit), followed by a valid-looking
+   good-table record and the original receipt, refuses
+   exit 2 with empty stdout and no sensitive bytes in the
+   refusal; the same long line with a correct receipt
+   skips only the affected table (`value_too_large`) and
+   compares the good table after it. Also gate-covered:
+   hash/row-count accounting (receipt `records` includes
+   the drained record; wrong records / per-table rows /
+   tables counts refuse), malformed overlong prefix (bad
+   kind/table/row, and a headless line with no field
+   prefix, re-sealed), cancellation as a producer cut
+   inside the drained value and a cut after the good
+   record before the receipt, and a full-disk stand-in
+   (`--disk-budget 1` live cap) refusing closed with empty
+   stdout and no sensitive bytes. No code change was
+   needed here: every drained byte was already hashed.
+5. **Taken.** `--db-map OLD=NEW` (and config `db OLD=NEW`)
+   maps the old snapshot only: an OLD present only in the
+   new snapshot now refuses exit 2 saying so (previously
+   only the neither-snapshot case refused; that still
+   refuses). Collisions refuse: two old databases renamed
+   to one target, and a target still present unrenamed in
+   the old snapshot (same-table and disjoint-table cases,
+   with the collision message taking precedence over the
+   merged-table receipt error ingest would otherwise
+   report). Gate-covered: cyclic swap A<->B and chain
+   A->B, B->C compare identical (each old name mapped once
+   by its original spelling), and FK references under
+   mapping — cross-database child/parent renamed
+   independently with the orphan counted once, and a
+   cyclic swap with an FK across the swapped databases.
+
+### Verification (2026-12-27, Blood 0.0.22)
+
+- Delta: `blood check` ok; `blood test` passed=2 failed=0
+  (cached); `blood build -o delta` ok. `blood lint` exit 1,
+  90 advice/warning items (70 needless-clone, 9
+  clone-in-loop, 6 manual-for-else, 3 bool-param-flag, 1
+  indexed-for-mut, 1 unwired-export); not lint-clean, no
+  soundness errors.
+- Delta `python3 gate.py`: **GATE PASS**, 188 `ok` lines
+  (v5: 158). The independent Python oracle now implements
+  the same FK/index pairing; the v5 FK-rename expectation
+  was updated to the v6 renamed-entry semantics. Secret
+  markers (now including `secret-overlong`) asserted
+  absent from stdout/stderr in every gate run; no work-dir
+  leftovers.
+- Delta `python3 gate.py --stress`: **STRESS PASS**,
+  1,120,823,780-byte pair (1.044 GiB), wall 24.32 s, peak
+  RSS 25.4 MiB (<50 MiB), peak spill 716,976,283 bytes,
+  totals exact (added/deleted 7750, changed 15500,
+  unchanged 1,626,750, rows 1,650,000/1,650,000, orphans
+  15->0, skipped 0/0), files cleaned.
+- Mask was not edited or rebuilt in this round; the gate's
+  Mask integration cases (including the new renumbered
+  FK+index DDL case) ran against the existing
+  `../blood-mask/mask` binary and passed.
+
+### Failed / untested / not taken (v6)
+
+- Failed in final runs: none. Lint is not clean (above).
+- `bench6m.py` was not rerun and no new speed number is
+  claimed; the 56 s vs 11 s figures are Duet's v4
+  measurement as recorded in v5.
+- Cancellation is tested as producer truncation and
+  full-disk as the live `--disk-budget` cap; an actual
+  SIGKILL mid-drain and a genuinely full filesystem were
+  not tested (a killed run still leaves the identifiable
+  `.blood-delta-<pid>-<nonce>.work` directory).
+- No real MySQL/MariaDB server dump or load by us: the
+  renumbered-name forms are synthetic server-shaped DDL
+  through Mask's parser plus hand-made streams. A rename
+  pairing is a heuristic match at one endpoint: a genuinely
+  dropped constraint plus a genuinely created one at the
+  same endpoint is indistinguishable from a rename and
+  reports as renamed (still a schema difference, never
+  identical). Unmodeled contents, skipped-table rows, and
+  skipped-FK orphan counts remain as in v5.
+
+### Files changed (v6)
+
+- Delta only: `main.blood`, `gate.py`, `delta` (rebuilt),
+  `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
+  not edited.
