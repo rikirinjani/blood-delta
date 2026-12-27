@@ -617,3 +617,7 @@ content. Odd-table data problems skip instead (above).
 
 See `REPORT.md` for gate/stress/benchmark numbers and what was
 not tested.
+
+## License
+
+MIT — see LICENSE.
