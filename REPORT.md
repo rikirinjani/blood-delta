@@ -900,3 +900,136 @@ leaves one Mask producer fix (below, not taken here).
 - Delta only: `main.blood`, `gate.py`, `delta` (rebuilt),
   `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
   not edited.
+
+## v8 (Dots seq 940)
+
+Local only; nothing published, pushed, opened as a PR, spent,
+or posted to the Common Room. `main.blood` 6598 lines,
+`gate.py` 5292. The stream remains v4 (parser pin
+`blood-mask/9`). No Mask change was needed or made; the
+gate's Mask integration cases ran against the existing
+`../blood-mask/mask` binary. `~/workspace/blood-mask` was
+not edited.
+
+### Judgement
+
+**Taken.** The advertised 128 FK cap was applied to the
+unpaired old+new descriptor union at ingest
+(`ctx.fks.len()` / `ctx.comp_fks.len()`), before rename
+pairing merged a renamed constraint's two descriptors.
+Reproduced first with Dots' synthetic shape (distinct
+child tables, one renamed FK each): 64 renamed FKs per
+snapshot = 64 renames, exit 1; 65 and 128 per snapshot
+refused exit 2 `too many foreign keys`, single-column and
+composite alike, although each snapshot was within cap.
+
+Exact cap semantics now:
+
+- **128 per snapshot, per kind**: at most 128
+  single-column FKs in each snapshot and at most 128
+  composite FKs in each snapshot (separate counts, as
+  before). The count is the snapshot's current schema
+  flags at ingest, so a schema redefinition/drop that
+  clears a table's FKs frees its slots. The 129th FK of a
+  kind in a snapshot refuses exit 2, empty stdout, naming
+  the scope, e.g. `too many foreign keys in old snapshot
+  (closed; cap is 128 single-column foreign keys per
+  snapshot)` (composite and new-snapshot forms likewise).
+- **Pre-pair union bounded separately at 256** schema
+  descriptors per kind (`MAX_FK_UNION = 2 * MAX_FKS`):
+  renamed constraints legitimately hold two descriptors
+  each before pairing, so 65–128 renamed FKs per snapshot
+  (130–256 descriptors pre-pair) compare as that many
+  renames, exit 1. Cleared descriptors from repeated
+  schema redefinitions still count toward the 256, so
+  redefinition cannot grow the union past it; hitting it
+  refuses naming the combined old+new descriptor union
+  and the 256/128 scopes.
+- **Config FKs keep their own 128 cap** (error now says
+  so) and are not charged against either snapshot's 128:
+  single-column descriptors held are at most
+  256 schema + 128 config = 384 (`MAX_FK_DESCRIPTORS`),
+  so memory stays explicitly bounded. A config FK on top
+  of 128 renamed schema FKs (257 descriptors pre-pair)
+  compares, gate-tested.
+- The cap is **not** a post-pair total: disjoint sets
+  within each snapshot's cap compare (gate: 65 old-only +
+  65 new-only on distinct child tables = 65 removed +
+  65 added, exit 1). Post-pair descriptors are bounded by
+  the same 256 schema (+128 config) bound.
+
+README's Caps wording now states this ("128
+single-column FKs per snapshot and 128 composite FKs per
+snapshot … pre-pair union … 256 schema descriptors per
+kind, plus at most 128 config FKs … 129 in either
+snapshot refuses"), replacing the bare "128 FKs"; the
+gate checks the wording. The v8 header comment in
+`main.blood` states the same scope.
+
+### Verification (2026-12-27, Blood 0.0.22)
+
+- Delta: `blood check` ok; `blood test` passed=2
+  failed=0 (cached); `blood build -o delta` ok.
+  `blood lint` exit 1, 92 advice/warning items (70
+  needless-clone, 9 clone-in-loop, 6 manual-for-else, 5
+  bool-param-flag — the new cap-refusal helper's
+  composite flag is the +1 vs v7 — 1 indexed-for-mut, 1
+  unwired-export); not lint-clean, no soundness errors.
+- Delta `python3 gate.py`: **GATE PASS**, 209 `ok` lines
+  (v7: 196; +13 v8 lines). New `v8_cases`, distinct
+  child tables one FK each: single-column and composite
+  each at 64/65/128 renamed FKs per snapshot = that many
+  renames, 0 added/removed, `rows_identical: true`,
+  exit 1 (65s also equal to the independent Python
+  oracle); 129 renamed per snapshot refuses exit 2 with
+  empty stdout naming the per-snapshot cap; 129 old-only
+  (union 129, inside the 256 bound) refuses the same
+  way, proving the refusal is the per-snapshot cap, not
+  the union; disjoint 65+65 and config-FK-plus-128-
+  renamed cases above; README wording. Secret markers
+  asserted absent from stdout/stderr; no work-dir
+  leftovers.
+- Manual probes (not in gate): 129 new-only refuses
+  naming the new snapshot; 128 identical single-column
+  FKs exit 0 identical.
+- Delta `python3 gate.py --stress`: **STRESS PASS**,
+  1,120,823,780-byte pair (1.044 GiB), wall 24.64 s,
+  peak RSS 25.0 MiB (<50 MiB), peak spill 716,976,283
+  bytes, totals exact (added/deleted 7750, changed
+  15500, unchanged 1,626,750, rows
+  1,650,000/1,650,000, orphans 15→0, skipped 0/0),
+  files cleaned. This single stress timing is not a
+  speed-gain claim.
+- Mask was not edited or rebuilt in this round; the
+  gate's Mask integration cases ran against the existing
+  `../blood-mask/mask` binary and passed (included in
+  the 209).
+
+### Failed / untested / not taken (v8)
+
+- Failed in final runs: none. Lint is not clean (above).
+- The 256 pre-pair union refusal itself is not
+  gate-triggered: reaching it needs repeated schema
+  redefinitions accumulating cleared descriptors (each
+  snapshot staying within 128), which is bounded by
+  construction and code-inspected, not exercised. The
+  per-snapshot 129 refusal is gate-tested both kinds.
+- A mixed snapshot at both caps at once (128
+  single-column + 128 composite in one snapshot) is not
+  gate-tested; the kinds are counted separately by
+  construction, as in v7.
+- No real MySQL/MariaDB dump with 65+ renamed FKs was
+  run by us: the cap cases are synthetic hand-made
+  streams (distinct child tables, one FK each). The
+  Mask producer fix from Duet seq 924 remains not taken
+  here, as in v7 (outside Delta; `blood-mask` untouched).
+- `bench6m.py` not rerun; no new 6M-row timing or
+  speed-gain claim. Over-6M-row / 10 GB shapes, a kill
+  while draining, and routines/events remain untested
+  (as in v7).
+
+### Files changed (v8)
+
+- Delta only: `main.blood`, `gate.py`, `delta` (rebuilt),
+  `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
+  not edited.

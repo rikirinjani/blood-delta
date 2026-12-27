@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate for blood-delta v7.
+"""Gate for blood-delta v8.
 
 Default: synthetic snapshot-stream pair with known changes
 (composite key, NULL/empty/'NULL'/default/binary/bool/number
@@ -1553,6 +1553,7 @@ def gate():
         v5_cases(tmp)
         v6_cases(tmp)
         v7_cases(tmp)
+        v8_cases(tmp)
         mask_integration(tmp)
         mask_v4_cases(tmp)
         mask_v5_cases(tmp)
@@ -4176,6 +4177,164 @@ def v7_cases(tmp):
           "v7 help wording")
     print("ok v7 README/help: renamed = same definition, "
           "other name; no speed-gain claim from single runs")
+
+
+def v8_cases(tmp):
+    # Dots seq940: the advertised 128 FK cap was applied to
+    # the unpaired old+new descriptor union before rename
+    # pairing, so 65 renamed FKs per snapshot (130
+    # descriptors pre-pair, each snapshot within cap)
+    # refused exit 2. The cap is per snapshot (single-column
+    # and composite separately); the pre-pair union is
+    # bounded separately at 256 schema descriptors per kind
+    # (plus at most 128 config FKs). Distinct child tables,
+    # one FK each (Dots' synthetic shape).
+    def meta(name):
+        return f"{name.encode().hex()}|no_action|no_action|simple"
+
+    def build(n, composite, side, prefix="c"):
+        schema = {}
+        snap = {}
+        if composite:
+            schema[b"p"] = ([(b"a", "int notnull"),
+                             (b"b", "int notnull")],
+                            [b"a", b"b"], [])
+            snap[b"p"] = [{b"a": N("1"), b"b": N("2")}]
+        else:
+            schema[b"p"] = ([(b"id", "int notnull")],
+                            [b"id"], [])
+            snap[b"p"] = [{b"id": N("1")}]
+        for i in range(n):
+            t = f"{prefix}{i:03d}".encode()
+            name = f"fk_{side}_{i}"
+            if composite:
+                cols = [(b"id", "int notnull"),
+                        (b"x", "int"), (b"y", "int")]
+                groups = [{"meta": meta(name),
+                           "pairs": [(b"x", b"p", b"a"),
+                                     (b"y", b"p", b"b")]}]
+                snap[t] = [{b"id": N("1"), b"x": N("1"),
+                            b"y": N("2")}]
+            else:
+                cols = [(b"id", "int notnull"),
+                        (b"pid", "int")]
+                groups = [{"meta": meta(name),
+                           "pairs": [(b"pid", b"p", b"id")]}]
+                snap[t] = [{b"id": N("1"), b"pid": N("1")}]
+            schema[t] = (cols, [b"id"], groups)
+        return emit(snap, schema)
+
+    for composite in (False, True):
+        kind = "composite" if composite else "single-column"
+        renamed_key = ("composite_foreign_keys_renamed"
+                       if composite
+                       else "foreign_keys_renamed")
+        added_key = ("composite_foreign_keys_added"
+                     if composite else "foreign_keys_added")
+        removed_key = ("composite_foreign_keys_removed"
+                       if composite
+                       else "foreign_keys_removed")
+        for n in (64, 65, 128):
+            p, oldp, newp = run_pair(
+                tmp, build(n, composite, "old"),
+                build(n, composite, "new"))
+            got = json.loads(p.stdout) if p.stdout else {}
+            sch = got.get("schema", {})
+            check(p.returncode == 1
+                  and got.get("identical") is False
+                  and got.get("rows_identical") is True
+                  and len(sch.get(renamed_key, [])) == n
+                  and sch.get(added_key) == []
+                  and sch.get(removed_key) == []
+                  and got["totals"]["orphans_old"] == 0
+                  and got["totals"]["orphans_new"] == 0
+                  and (composite
+                       or len(got["foreign_keys"]) == n),
+                  f"v8 {kind} {n} renamed/snapshot: "
+                  f"rc={p.returncode} {p.stderr.strip()}")
+            if n == 65:
+                check(got == oracle("", oldp, newp),
+                      f"v8 {kind} 65 renamed != oracle")
+            print(f"ok v8 {kind} FK cap: {n} renamed FKs "
+                  f"per snapshot = {n} renames, exit 1")
+        # 129 per snapshot still refuses, naming the scope
+        p, _o, _n = run_pair(
+            tmp, build(129, composite, "old"),
+            build(129, composite, "new"))
+        check(p.returncode == 2 and p.stdout == ""
+              and "too many" in p.stderr
+              and "128" in p.stderr
+              and "per snapshot" in p.stderr
+              and "old snapshot" in p.stderr,
+              f"v8 {kind} 129/snapshot: rc={p.returncode} "
+              f"{p.stderr.strip()}")
+        print(f"ok v8 {kind} FK cap: 129 per snapshot "
+              f"refuses exit 2 (cap named per snapshot)")
+        # 129 on one side only: the union (129) fits the
+        # 256 pre-pair bound, so this refusal can only be
+        # the per-snapshot cap
+        p, _o, _n = run_pair(
+            tmp, build(129, composite, "old"),
+            build(0, composite, "new"))
+        check(p.returncode == 2 and p.stdout == ""
+              and "per snapshot" in p.stderr,
+              f"v8 {kind} 129 old-only: rc={p.returncode} "
+              f"{p.stderr.strip()}")
+        print(f"ok v8 {kind} FK cap: 129 old-only refuses "
+              f"(per-snapshot, not union)")
+
+    # Disjoint sets: 65 old-only + 65 new-only on distinct
+    # child tables (union 130, each snapshot 65) compare as
+    # 65 removed + 65 added, not a cap refusal and not
+    # renames.
+    p, oldp, newp = run_pair(
+        tmp, build(65, False, "old", prefix="c"),
+        build(65, False, "new", prefix="d"))
+    got = json.loads(p.stdout)
+    sch = got["schema"]
+    check(p.returncode == 1
+          and len(sch["foreign_keys_removed"]) == 65
+          and len(sch["foreign_keys_added"]) == 65
+          and sch["foreign_keys_renamed"] == []
+          and got == oracle("", oldp, newp),
+          f"v8 disjoint 65+65: rc={p.returncode} "
+          f"{p.stderr.strip()}")
+    print("ok v8 FK cap: disjoint 65 old-only + 65 new-only "
+          "= 65 removed + 65 added, exit 1")
+
+    # A config FK (its own 128 cap) on top of 128 renamed
+    # schema FKs: 257 descriptors pre-pair, still compares.
+    oldp = os.path.join(tmp, "v8-cfg-old.snap")
+    newp = os.path.join(tmp, "v8-cfg-new.snap")
+    cfgp = os.path.join(tmp, "v8-config.txt")
+    write_lines(oldp, build(128, False, "old"))
+    write_lines(newp, build(128, False, "new"))
+    with open(cfgp, "w") as f:
+        f.write("fk synthetic.c000.id synthetic.p.id\n")
+    p = run_delta(["--config", cfgp, oldp, newp], tmp)
+    got = json.loads(p.stdout) if p.stdout else {}
+    check(p.returncode == 1
+          and len(got.get("schema", {}).get(
+              "foreign_keys_renamed", [])) == 128
+          and len(got.get("foreign_keys", [])) == 129
+          and got["totals"]["orphans_old"] == 0
+          and got["totals"]["orphans_new"] == 0,
+          f"v8 config FK + 128 renamed: rc={p.returncode} "
+          f"{p.stderr.strip()}")
+    print("ok v8 FK cap: config FK + 128 renamed schema "
+          "FKs compares (129 FK entries, exit 1)")
+
+    # README cap wording matches the semantics above
+    with open(os.path.join(HERE, "README.md")) as f:
+        readme = f.read()
+    check("128 single-column FKs per snapshot" in readme
+          and "128 composite FKs per snapshot" in readme
+          and "256" in readme
+          and "before rename pairing" in readme
+          and "128 FKs," not in readme,
+          "v8 README FK cap wording")
+    print("ok v8 README: FK cap stated per snapshot, "
+          "256 pre-pair union bound")
 
 
 def mask_integration(tmp):

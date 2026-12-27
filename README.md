@@ -1,7 +1,7 @@
 # blood-delta
 
 Bounded-memory semantic comparison of two database snapshots, in
-Blood 0.0.22. Local only; not published. This is Delta v7; the
+Blood 0.0.22. Local only; not published. This is Delta v8; the
 stream format remains v4, with the v5 `!skip` line and
 `unsupported_charset` extras token described below.
 
@@ -521,7 +521,16 @@ content. Odd-table data problems skip instead (above).
   reads as innodb; an FK constraint name is compared as
   spelled. View/trigger definitions, partitioning contents,
   and utf8mb3/latin1 table contents are not compared.
-- Caps: 1024 tables, 65536 columns total (4096/table), 128 FKs,
+- Caps: 1024 tables, 65536 columns total (4096/table),
+  128 single-column FKs per snapshot and
+  128 composite FKs per snapshot (the FK cap is per
+  snapshot, counted separately by kind — not across the
+  old+new union: a renamed constraint is two descriptors
+  before rename pairing, so the pre-pair union is bounded
+  separately at 256 schema descriptors per kind, plus at
+  most 128 config FKs; 65–128 renamed FKs per snapshot
+  therefore compare as renames, and 129 in either
+  snapshot refuses exit 2 naming that snapshot),
   1024 indexes/table, 32 key columns, 1024-byte names,
   8192-byte type descriptors, 64 KiB index descriptors,
   256 KiB canonical value, 384 KiB row record, 1 MiB config,
@@ -538,7 +547,7 @@ content. Odd-table data problems skip instead (above).
   and the good table is compared. A truncated drained
   line, a malformed overlong prefix, or an extra field still
   refuses, as do over-long control/schema lines.
-- Speed/compact stream: **deferred, not taken in v7**
+- Speed/compact stream: **deferred, not taken in v8**
   (correctness first; no cheap win was taken).
   No speed-gain claim is made from single runs: one timing,
   or two, on one machine does not show Delta got faster,

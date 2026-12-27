@@ -1,6 +1,6 @@
 namespace delta
 
-// blood-delta v7 (Blood 0.0.22): bounded-memory semantic
+// blood-delta v8 (Blood 0.0.22): bounded-memory semantic
 // comparison of two database snapshots.
 //
 // Inputs are two blood-mask `--snapshot` streams (v4; legacy
@@ -82,7 +82,13 @@ namespace delta
 // success and refusal), k-way merged to assemble rows, rows
 // external-sorted by (table, canonical key), merge-compared.
 // FK values spilled the same way. Nothing scales with
-// snapshot size except spill disk; schema is capped.
+// snapshot size except spill disk; schema is capped. The
+// FK cap is 128 per snapshot (single-column and composite
+// counted separately), not 128 across the unpaired old+new
+// union: renamed constraints exist as two descriptors
+// before rename pairing, so that union is bounded
+// separately at 256 schema descriptors per kind (plus at
+// most 128 config FK descriptors, single-column only).
 //
 // Structural problems refuse (exit 2, nothing on stdout):
 // undeclared table/column, malformed stream/config/extras,
@@ -96,7 +102,9 @@ namespace delta
 const MAX_TABLES: u64 = 1024
 const MAX_COLS: u64 = 65536
 const MAX_COLS_PER_TABLE: u64 = 4096
-const MAX_FKS: u64 = 128
+const MAX_FKS: u64 = 128             // per snapshot, per kind
+const MAX_FK_UNION: u64 = 256        // old+new schema FK descriptors per kind, before rename pairing (2 * MAX_FKS)
+const MAX_FK_DESCRIPTORS: u64 = 384  // single-column descriptors held: MAX_FK_UNION + 128 config FKs
 const MAX_INDEXES_PER_TABLE: u64 = 1024
 const MAX_KEY_COLS: u64 = 32
 const MAX_NAME: u64 = 1024
@@ -1386,7 +1394,7 @@ fn parse_config(mut ctx: Ctx, data: [u8]) -> bool {
                 if i != line.len() { return refuse(mut ctx, badmsg) }
                 if raw_fks.len() >= MAX_FKS {
                     return refuse(mut ctx,
-                        "error: too many foreign keys in config (closed)")
+                        "error: too many foreign keys in config (closed; cap is 128 config foreign keys)")
                 }
                 raw_fks.push(RawFk {
                     child_db: child[0].clone(),
@@ -1691,6 +1699,69 @@ fn comp_fk_meta_changed(ctx: Ctx, f: u64) -> bool {
         && ctx.comp_fks[f].meta_new != ""
         && fk_meta_suffix(ctx.comp_fks[f].meta_old.clone())
             != fk_meta_suffix(ctx.comp_fks[f].meta_new.clone())
+}
+
+// FK cap scope (v8): MAX_FKS (128) applies per snapshot,
+// single-column and composite counted separately -- not to
+// the unpaired old+new descriptor union. A renamed
+// constraint is two descriptors (old name, new name) until
+// pair_fk_renames merges them, so 65..128 renamed FKs per
+// snapshot legitimately hold 130..256 descriptors pre-pair.
+// That union is bounded separately (MAX_FK_UNION=256 schema
+// descriptors per kind; single-column storage also holds at
+// most 128 config FKs, MAX_FK_DESCRIPTORS=384), so memory
+// stays capped and a snapshot over 128 of a kind refuses
+// naming that snapshot, however the other side looks.
+fn fk_side_count(ctx: Ctx, is_new: bool) -> u64 {
+    let n: u64 = 0
+    for f in 0..ctx.fks.len() {
+        if is_new {
+            if ctx.fks[f].schema_new { n += 1 }
+        } else if ctx.fks[f].schema_old { n += 1 }
+    }
+    n
+}
+
+// Schema-origin single-column descriptors held (config FKs
+// are capped separately at 128 and merge into a schema
+// descriptor when endpoints match, so total held is at
+// most MAX_FK_DESCRIPTORS=384). from_config marks origin
+// during ingest; pairing, which ORs the flag, runs later.
+// Cleared descriptors from a schema redefinition/drop stay
+// counted here, so repeated redefinitions cannot grow the
+// union past MAX_FK_UNION either.
+fn fk_schema_descriptor_count(ctx: Ctx) -> u64 {
+    let n: u64 = 0
+    for f in 0..ctx.fks.len() {
+        if !ctx.fks[f].from_config { n += 1 }
+    }
+    n
+}
+
+fn comp_fk_side_count(ctx: Ctx, is_new: bool) -> u64 {
+    let n: u64 = 0
+    for f in 0..ctx.comp_fks.len() {
+        if is_new {
+            if ctx.comp_fks[f].schema_new { n += 1 }
+        } else if ctx.comp_fks[f].schema_old { n += 1 }
+    }
+    n
+}
+
+fn fk_cap_refuse(mut ctx: Ctx, is_new: bool,
+                 composite: bool) -> bool {
+    let msg = if composite {
+        if is_new {
+            "error: too many composite foreign keys in new snapshot (closed; cap is 128 composite foreign keys per snapshot)"
+        } else {
+            "error: too many composite foreign keys in old snapshot (closed; cap is 128 composite foreign keys per snapshot)"
+        }
+    } else if is_new {
+        "error: too many foreign keys in new snapshot (closed; cap is 128 single-column foreign keys per snapshot)"
+    } else {
+        "error: too many foreign keys in old snapshot (closed; cap is 128 single-column foreign keys per snapshot)"
+    }
+    refuse(mut ctx, msg)
 }
 
 // Pair old-only with new-only FK constraints that share an
@@ -2185,9 +2256,9 @@ fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
                 found = true
             }
             if !found {
-                if ctx.fks.len() >= MAX_FKS {
+                if fk_schema_descriptor_count(ctx) >= MAX_FK_UNION {
                     return refuse(mut ctx,
-                        "error: too many foreign keys (closed)")
+                        "error: too many foreign keys in combined old+new+config descriptor union (closed; pre-pair cap is 256 old+new schema descriptors plus up to 128 config, 128 per snapshot)")
                 }
                 fi = ctx.fks.len()
                 ctx.fks.push(Fk {
@@ -2215,6 +2286,9 @@ fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
             if already {
                 return refuse(mut ctx,
                     "error: duplicate foreign key constraint in snapshot schema (closed; duplicate constraints over one endpoint must be named, unnamed duplicates are unsupported)")
+            }
+            if fk_side_count(ctx, is_new) >= MAX_FKS {
+                return fk_cap_refuse(mut ctx, is_new, false)
             }
             if is_new {
                 ctx.fks[fi].schema_new = true
@@ -2275,9 +2349,9 @@ fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
                 found = true
             }
             if !found {
-                if ctx.comp_fks.len() >= MAX_FKS {
+                if ctx.comp_fks.len() >= MAX_FK_UNION {
                     return refuse(mut ctx,
-                        "error: too many foreign keys (closed)")
+                        "error: too many composite foreign keys in combined old+new descriptor union (closed; pre-pair cap is 256 old+new schema descriptors, 128 per snapshot)")
                 }
                 fi = ctx.comp_fks.len()
                 ctx.comp_fks.push(CompFk {
@@ -2303,6 +2377,9 @@ fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
             if already {
                 return refuse(mut ctx,
                     "error: duplicate foreign key constraint in snapshot schema (closed; duplicate constraints over one endpoint must be named, unnamed duplicates are unsupported)")
+            }
+            if comp_fk_side_count(ctx, is_new) >= MAX_FKS {
+                return fk_cap_refuse(mut ctx, is_new, true)
             }
             if is_new {
                 ctx.comp_fks[fi].schema_new = true
