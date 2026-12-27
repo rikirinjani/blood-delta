@@ -605,7 +605,7 @@ fn is_text_base(base: str) -> bool {
 }
 
 // Canonicalise a type descriptor on ingest so spellings the
-// server treats alike do not diff (Duet v4 false-schema
+// server treats alike do not diff (reviewer v4 false-schema
 // list): collation on a non-text column is inherited noise
 // (an int under a table COLLATE), and DEFAULT NULL on a
 // text/blob/json/enum/set column is the implicit default.
@@ -5088,7 +5088,7 @@ fn compute_totals(ctx: Ctx) -> Totals {
     // identical_modeled: rows + modelled schema equal AND
     // every table actually compared. A skipped table/item
     // makes it false: its rows were not matched, so modelled
-    // identity is not proven (Duet v4: identical_modeled was
+    // identity is not proven (reviewer v4: identical_modeled was
     // true over a skipped table whose receipt counts already
     // proved a difference). identical additionally requires
     // completeness, so a CHECK-only pair is never an
@@ -6179,7 +6179,7 @@ fn build_csv(ctx: Ctx, tot: Totals) -> str {
                     name_str(idx_renamed_list[j].follows), 1)
         }
     }
-    // composite FK schema detail (Dots v4: CSV must carry
+    // composite FK schema detail (reviewer v4: CSV must carry
     // the same composite FK change JSON does, not only a
     // summary): child/parent column lists joined with '+',
     // metric is the constraint name when named

@@ -1973,7 +1973,7 @@ def v2_cases(tmp):
 
 def v3_cases(tmp):
     # Equal rows, different constraints: never identical.
-    # (Dots seq 848: DEFAULT/UNIQUE/index/enum/set/
+    # (reviewer seq 848: DEFAULT/UNIQUE/index/enum/set/
     # auto_increment must be in the schema descriptors.)
     rows = {b"t": [{b"id": N("1"), b"v": S("x")},
                    {b"id": N("2"), b"v": S("y")}]}
@@ -2298,7 +2298,7 @@ def backtick_names(tmp):
 
 
 def v4_cases(tmp):
-    # Dots 863 + Duet 868: per-table unmodeled presence,
+    # Reviewer 863 + reviewer 868: per-table unmodeled presence,
     # complete/full_schema_unknown, strict, unique fallback,
     # skip-odd-table, column order, BIT, engine/FK meta,
     # db renaming, descriptor normalisation, short-row disk.
@@ -2785,7 +2785,7 @@ def v4_cases(tmp):
 
 
 def v5_cases(tmp):
-    # Duet seq882 + Dots seq892: identical_modeled over
+    # Reviewer seq882 + reviewer seq892: identical_modeled over
     # skipped tables, over-long value drain, db-map typo,
     # ignored counter/collation naming, composite FK CSV
     # parity, duplicate named FK constraints, !skip items,
@@ -2811,7 +2811,7 @@ def v5_cases(tmp):
         return False
 
     # 1) identical_modeled false over a skipped table whose
-    # receipt counts already prove a difference (Duet check:
+    # receipt counts already prove a difference (reviewer check:
     # g equal, log no key 2 vs 5 rows), JSON and CSV
     g_spec = ([(b"id", "int notnull")], [b"id"], [])
     log_spec = ([(b"m", "varchar(20)")], [], [])
@@ -3169,7 +3169,7 @@ def v5_cases(tmp):
 
 
 def v6_cases(tmp):
-    # Duet seq901 + Dots seq898: FK/index rename pairing,
+    # Reviewer seq901 + reviewer seq898: FK/index rename pairing,
     # README speed honesty, overlong-line corruption gate,
     # db-map old-only + collisions / cyclic swaps / FK refs.
     def csv_rows(text):
@@ -3854,7 +3854,7 @@ def v6_cases(tmp):
 
 
 def v7_cases(tmp):
-    # Duet seq913 (via parent summary; seq924 confirms the
+    # Reviewer seq913 (via parent summary; seq924 confirms the
     # rename/KEY-order behaviour and leaves rows_identical
     # optional): (1a) index rename following an FK rename,
     # (1b) KEY-line order only = identical, (2)
@@ -4198,7 +4198,7 @@ def v7_cases(tmp):
 
 
 def v10_cases(tmp):
-    # v8 semantics (Dots seq940) at v10 caps (Duet real
+    # v8 semantics (reviewer seq940) at v10 caps (reviewer real
     # MySQL/MariaDB: caps too low): MAX_TABLES 1024->8192,
     # MAX_FKS 128->4096 per snapshot per kind (config FK cap
     # is MAX_FKS too, so 4096), MAX_FK_UNION 256->8192,
@@ -4206,11 +4206,11 @@ def v10_cases(tmp):
     # config). The cap is per snapshot (single-column and
     # composite separately), not across the unpaired old+new
     # union; the pre-pair union is bounded separately.
-    # Dots seq959 diagnostic precedence, taken: when the
+    # Reviewer seq959 diagnostic precedence, taken: when the
     # incoming snapshot is already at its cap and the union
     # is also full, the refusal names the snapshot cap, not
     # the combined union. Distinct child tables, one FK
-    # each (Dots' synthetic shape), generated
+    # each (reviewer's synthetic shape), generated
     # programmatically.
     def meta(name):
         return f"{name.encode().hex()}|no_action|no_action|simple"
@@ -4363,7 +4363,7 @@ def v10_cases(tmp):
               f"rc={p.returncode} {p.stderr.strip()}")
         print(f"ok v10 {kind} FK cap: 4097 old-only refuses "
               f"(per-snapshot, not union)")
-        # Diagnostic precedence (Dots seq959): 4096 old +
+        # Diagnostic precedence (reviewer seq959): 4096 old +
         # 4097 new distinct names reaches both bounds on
         # the last new FK (new side at 4096, union at
         # 8192); the refusal must name the new-snapshot
@@ -4478,7 +4478,7 @@ def v10_cases(tmp):
     print("ok v10 table cap: 8193 tables refuse exit 2 "
           "(8192 cap named)")
 
-    # Duet scale shape: 1500 tables + 2000 FKs gives a
+    # Reviewer scale shape: 1500 tables + 2000 FKs gives a
     # report, with a few renamed FKs and known row counts.
     # Parent p + 1499 children; first 501 children carry a
     # second FK (501*2 + 998 = 2000). New side: 3 FKs
@@ -4567,7 +4567,7 @@ def v10_cases(tmp):
 
 
 def v9_cases(tmp):
-    # Duet seq943 + Dots seq944: rows_identical was true
+    # Reviewer seq943 + reviewer seq944: rows_identical was true
     # when a populated column was dropped, a DEFAULT
     # column added, a column renamed, or an empty table
     # added/dropped, because row matching compares only
@@ -5455,7 +5455,7 @@ def mask_v4_cases(tmp):
 
 
 def mask_v5_cases(tmp):
-    # Duet seq882 producer side + Dots seq892: snapshot skip
+    # Reviewer seq882 producer side + reviewer seq892: snapshot skip
     # for view/trigger/utf8mb3/latin1/partitions (good table
     # counted, exit 1, item named), ignored counter/
     # collation, duplicate named FK DDL, composite FK CSV.

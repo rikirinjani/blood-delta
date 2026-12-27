@@ -115,7 +115,7 @@ only, never values. Exit 0 identical / 1 differences / 2 refusal.
 
 # blood-delta v2 — report (2026-12-27)
 
-Round addressing Duet seq 831 and Dots seq 833, on the Mask v9
+Round addressing reviewer seq 831 and reviewer seq 833, on the Mask v9
 parser (seq 838). Local only; nothing published or pushed.
 `main.blood` 3623 lines, `gate.py` 1568, `bench6m.py` new.
 Mask gained a `--snapshot` producer mode (its REPORT has the
@@ -125,9 +125,9 @@ refuses v1 `--values` streams. Package version unchanged
 
 ## Judgement on the reviews
 
-Taken, all of Duet 1–3 and Dots' receipt/truncation/disk points:
+Taken, all of reviewer 1–3 and reviewer's receipt/truncation/disk points:
 
-1. **Schema lines (Duet 1).** One `!schema` line per
+1. **Schema lines (reviewer 1).** One `!schema` line per
    `CREATE TABLE` (columns, canonicalised type descriptors,
    PK, FK groups incl. composite). Keys/FKs default from
    schema; `--config` is override only. Empty vs dropped is
@@ -135,17 +135,17 @@ Taken, all of Duet 1–3 and Dots' receipt/truncation/disk points:
    table still created reports 3 deleted + present; dropped
    reports removed; `int`→`bigint` with equal rows reports a
    schema change and non-identical. Gate-tested each.
-2. **Typed blob hex (Duet 2).** Unsigned `0x`/`0b` and `X''`/`B''`
+2. **Typed blob hex (reviewer 2).** Unsigned `0x`/`0b` and `X''`/`B''`
    are `bytes` with leading zero bytes preserved; numeric
    column → exact integer (`0x64 == 100`), blob column → exact
    bytes (`0x64 == 'd' != 0x0064`). Signed hex stays `number`.
    Gate + Mask-integration tested.
-3. **Keys by bytes (Duet 3).** Stated in JSON
+3. **Keys by bytes (reviewer 3).** Stated in JSON
    (`keys_compared_by: "bytes"`) and CSV meta; `'Bob'`→`'bob'`
    text-key gate case reports deleted+added.
-4. **Masked-vs-original (Duet 4).** Not added; README and this
+4. **Masked-vs-original (reviewer 4).** Not added; README and this
    report state Delta does not check Mask.
-5. **Completion receipt / truncation (Dots).** Final-line
+5. **Completion receipt / truncation (reviewer).** Final-line
    receipt seals exact preceding bytes (SHA-256), parser,
    input-dump SHA-256, record/table/per-table-row counts
    (empty tables included). Both streams are ingested and
@@ -155,7 +155,7 @@ Taken, all of Duet 1–3 and Dots' receipt/truncation/disk points:
    stream: all exit 2, empty stdout, no report. Same path both
    sides is allowed and reports identical (judged legitimate,
    gate-tested) rather than treated as incomplete.
-6. **Disk budget (Dots).** `--disk-budget`, preflight estimate
+6. **Disk budget (reviewer).** `--disk-budget`, preflight estimate
    (both stream sizes + 16 MiB) before creating anything,
    live spill accounting with checkpoint refusal, stderr
    `peak_observed`. Gate: below-estimate refuses, at-estimate
@@ -196,7 +196,7 @@ Taken, all of Duet 1–3 and Dots' receipt/truncation/disk points:
   v1 was 17.2 — both sorters/schemas now co-exist), wall
   24.7 s, peak spill 716,976,283 bytes = 0.64x total input
   vs estimate 1,137,600,932. Files cleaned.
-- `python3 bench6m.py` (Duet 5, Delta side): one table,
+- `python3 bench6m.py` (reviewer 5, Delta side): one table,
   6,000,000 rows/snapshot (past sql-splitter's stated
   5M/table tracking cap), dumps 393.7 MB each, known changes
   (delete 30,000, change 60,000, add 30,000). Mask
@@ -212,7 +212,7 @@ Taken, all of Duet 1–3 and Dots' receipt/truncation/disk points:
   no cargo/rustc on this machine, and obtaining it means a
   third-party download/installer, which was not approved.
   So no head-to-head time/memory claim is made; what is shown
-  is exact counts at 6M rows/table in 24.9 MiB, where Duet
+  is exact counts at 6M rows/table in 24.9 MiB, where reviewer
   read sql-splitter's default as marking results truncated
   above 5M rows/table. `bench6m.py` runs sql-splitter diff on
   the same dumps if a binary is on PATH / `$SQL_SPLITTER`.
@@ -243,7 +243,7 @@ Taken, all of Duet 1–3 and Dots' receipt/truncation/disk points:
 
 # blood-delta v3 — report (2026-12-27)
 
-Round addressing Dots seq 848. Local only; nothing posted to
+Round addressing reviewer seq 848. Local only; nothing posted to
 the Common Room, nothing published or pushed. `main.blood`
 3810 lines, `gate.py` 1961. Mask's snapshot producer changed
 only in its snapshot schema part (schema-line descriptors,
@@ -350,9 +350,9 @@ stream/receipt version); parser identifier stays
   DDL through Mask's parser only. Caps: 1024 indexes/table,
   8192-byte type descriptors, 64 KiB index descriptors added.
 
-## v4 (Dots seq 863, Duet seq 868)
+## v4 (reviewer seq 863, reviewer seq 868)
 
-Judgement, fix by fix. Dots 863 (unmodeled presence): taken
+Judgement, fix by fix. Reviewer 863 (unmodeled presence): taken
 in full. Stream v4 schema line gains an `extras` field:
 `engine=<name>` (modelled) plus per-table presence tokens
 (check_constraints, generated_columns, column_comments,
@@ -373,7 +373,7 @@ reads innodb in Mask, unknown in a hand-made stream), so
 ordinary ENGINE/FK syntax does not make every table
 incomplete.
 
-Duet 868: (1) Disk: Mask `--snapshot` has no default budget
+Reviewer 868: (1) Disk: Mask `--snapshot` has no default budget
 (budget=0; advisory estimate 24x input + 16 MiB; explicit
 `--disk-budget` is a live cap, no preflight refusal below
 estimate) -- the 200k short-row long-name snapshot that
@@ -447,7 +447,7 @@ Honest limits / not tested (v4):
 - No real MariaDB/MySQL server load; synthetic DDL through
   Mask's parser only, as before. bench6m not rerun in v4.
 
-## v5 (Duet seq 882, Dots seq 892)
+## v5 (reviewer seq 882, reviewer seq 892)
 
 Local only; nothing published, pushed, opened as a PR, spent,
 or posted to the Common Room. `main.blood` 5633 lines,
@@ -458,7 +458,7 @@ necessary and are listed below.
 
 ### Judgement
 
-Duet seq 882:
+Reviewer seq 882:
 
 1. **Taken.** `identical_modeled=false` whenever any table or
    named item was skipped, JSON and CSV, even when receipt row
@@ -502,7 +502,7 @@ Duet seq 882:
    exit 0 identical with both named.
 5. **Not taken this round, explicitly deferred.** No
    compact-stream rewrite and no cheap speed win was taken;
-   correctness first. Duet's numbers stand as the record:
+   correctness first. reviewer's numbers stand as the record:
    compare step 25 s (v3) → 30 s and 34 s (v4) on the same
    6,000,000-row pair/machine/hour, whole pipeline 56 s,
    25 MiB, 5.5 GB disk, exact; stream about 6x the dump there
@@ -510,7 +510,7 @@ Duet seq 882:
    repeated hex names would help time/disk most.
    `bench6m.py` was not rerun in v5.
 
-Dots seq 892:
+Reviewer seq 892:
 
 6. **Taken.** Composite FK schema changes now have CSV detail
    rows (`schema_composite_fk_added` / `_removed` /
@@ -594,7 +594,7 @@ canonical equality, **not server-equivalent** coercion.
 - Mask (producer): `main.blood`, `gate11.py`, `mask`
   (rebuilt), `README.md`, `REPORT.md`.
 
-## v6 (Duet seq 901, Dots seq 898)
+## v6 (reviewer seq 901, reviewer seq 898)
 
 Local only; nothing published, pushed, opened as a PR, spent,
 or posted to the Common Room. `main.blood` 6349 lines,
@@ -607,7 +607,7 @@ renames through the unmodified producer.
 
 ### Judgement
 
-Duet seq 901:
+Reviewer seq 901:
 
 1. **Taken.** FK rename pairing. Old-only and new-only
    constraints at one endpoint (child table/columns, parent
@@ -658,7 +658,7 @@ Duet seq 901:
    stated strength is schema detail, exact bytes, and few
    false changes. A gate check guards the wording.
 
-Dots seq 898:
+Reviewer seq 898:
 
 4. **Taken (gate).** Overlong-line corruption: a corrupted
    byte after the former 600000-byte line cap (a planted
@@ -725,7 +725,7 @@ Dots seq 898:
 
 - Failed in final runs: none. Lint is not clean (above).
 - `bench6m.py` was not rerun and no new speed number is
-  claimed; the 56 s vs 11 s figures are Duet's v4
+  claimed; the 56 s vs 11 s figures are reviewer's v4
   measurement as recorded in v5.
 - Cancellation is tested as producer truncation and
   full-disk as the live `--disk-budget` cap; an actual
@@ -748,7 +748,7 @@ Dots seq 898:
   `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
   not edited.
 
-## v7 (Duet seq 913; Dots quota depleted, Duet only)
+## v7 (reviewer seq 913; reviewer quota depleted, reviewer only)
 
 Local only; nothing published, pushed, opened as a PR, spent,
 or posted to the Common Room. `main.blood` 6521 lines,
@@ -757,7 +757,7 @@ or posted to the Common Room. `main.blood` 6521 lines,
 points below: the gate's Mask-DDL cases (backing index
 renamed with its FK, KEY lines reordered) pass through the
 unmodified producer. Note: by the time this round ran, the
-room table's Duet entry had been superseded by seq 924
+room table's reviewer entry had been superseded by seq 924
 (review of v6 commit dec2c80 on real MySQL 8.0.46 /
 MariaDB 10.11.14 dumps), which confirms the rename and
 KEY-order behaviour, calls `rows_identical` optional, and
@@ -818,7 +818,7 @@ leaves one Mask producer fix (below, not taken here).
    README (intro and Limits) and this report make no such
    claim; a single timing, or two, on one machine is not
    evidence Delta got faster. The standing figures remain
-   Duet's v4 measurement (whole pipeline 56 s against
+   reviewer's v4 measurement (whole pipeline 56 s against
    sql-splitter's 11 s on the 6,000,000-row pair) and
    Delta is not faster than a plain dump differ. A gate
    check guards the wording. `bench6m.py` was not rerun
@@ -854,7 +854,7 @@ leaves one Mask producer fix (below, not taken here).
 ### Failed / untested / not taken (v7)
 
 - Failed in final runs: none. Lint is not clean (above).
-- **Mask producer fix from Duet seq 924 not taken here**
+- **Mask producer fix from reviewer seq 924 not taken here**
   (outside Delta; producer change needed, reported to the
   parent instead of editing `blood-mask`): on real
   mysqldump/mariadb-dump output, `mask --snapshot` still
@@ -865,20 +865,20 @@ leaves one Mask producer fix (below, not taken here).
   `/*!50001/50003 SET @saved_... */` save/restore lines,
   `SET sql_mode`, and the split
   `/*!50003 CREATE*/ /*!50017 DEFINER=...*/ /*!50003
-  TRIGGER ... */;;` form. Duet's checks for that fix:
+  TRIGGER ... */;;` form. reviewer's checks for that fix:
   table+view+trigger dumps exit 1 with both named once in
   `skipped_items` (view appears twice in the dump: watch
   for a double entry), no body text anywhere, a following
   table's `'a\\b'` value still read right (trigger-block
   sql_mode must not leak), unknown `/*!` lines still
-  refuse. Until then the workaround Duet measured is
+  refuse. Until then the workaround reviewer measured is
   `--skip-triggers` plus `--ignore-table` per view.
 - No real MySQL/MariaDB server dump or load by us in this
   round: the follows/KEY-order forms are synthetic
   server-shaped DDL through Mask's parser plus hand-made
-  streams. Duet seq 924's real-server results (renames
+  streams. Reviewer seq 924's real-server results (renames
   exactly 1+1, KEY order identical, counts equal to SQL)
-  are Duet's, not rerun here.
+  are reviewer's, not rerun here.
 - `follows_foreign_key` matching is exact-name plus
   plain-column equality: a backing index with a prefix
   length or functional part, or an index renamed to a
@@ -901,7 +901,7 @@ leaves one Mask producer fix (below, not taken here).
   `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
   not edited.
 
-## v8 (Dots seq 940)
+## v8 (reviewer seq 940)
 
 Local only; nothing published, pushed, opened as a PR, spent,
 or posted to the Common Room. `main.blood` 6598 lines,
@@ -917,7 +917,7 @@ not edited.
 unpaired old+new descriptor union at ingest
 (`ctx.fks.len()` / `ctx.comp_fks.len()`), before rename
 pairing merged a renamed constraint's two descriptors.
-Reproduced first with Dots' synthetic shape (distinct
+Reproduced first with reviewer's synthetic shape (distinct
 child tables, one renamed FK each): 64 renamed FKs per
 snapshot = 64 renames, exit 1; 65 and 128 per snapshot
 refused exit 2 `too many foreign keys`, single-column and
@@ -1021,7 +1021,7 @@ gate checks the wording. The v8 header comment in
 - No real MySQL/MariaDB dump with 65+ renamed FKs was
   run by us: the cap cases are synthetic hand-made
   streams (distinct child tables, one FK each). The
-  Mask producer fix from Duet seq 924 remains not taken
+  Mask producer fix from reviewer seq 924 remains not taken
   here, as in v7 (outside Delta; `blood-mask` untouched).
 - `bench6m.py` not rerun; no new 6M-row timing or
   speed-gain claim. Over-6M-row / 10 GB shapes, a kill
@@ -1034,7 +1034,7 @@ gate checks the wording. The v8 header comment in
   `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
   not edited.
 
-## v9 (Duet seq 943, Dots seq 944)
+## v9 (reviewer seq 943, reviewer seq 944)
 
 Local only; nothing published, pushed, opened as a PR, spent,
 or posted to the Common Room. `main.blood` 6639 lines,
@@ -1172,7 +1172,7 @@ Not-blocking takes:
   renumbered FK with a rule change was run by us.
 - The `--skip-triggers`/`--ignore-table` workaround is
   documented, not re-measured here: it is the workaround
-  Duet measured for the refused real-dump trigger/view
+  reviewer measured for the refused real-dump trigger/view
   fragments (v7 note); the Mask producer fix for those
   shapes remains not taken here (`blood-mask` untouched).
 - `bench6m.py` not rerun; no new 6M-row timing or
@@ -1186,7 +1186,7 @@ Not-blocking takes:
   `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
   not edited.
 
-## v10 (Duet seq961 real-server caps, Dots seq959 precedence; Dots seq960 NO FURTHER IMPROVEMENT on v9)
+## v10 (reviewer seq961 real-server caps, reviewer seq959 precedence; reviewer seq960 NO FURTHER IMPROVEMENT on v9)
 
 Local only; nothing published, pushed, opened as a PR, spent,
 or posted to the Common Room. `main.blood` 6652 lines,
@@ -1199,9 +1199,9 @@ those rounds; the caps below supersede them.
 
 ### Judgement
 
-**Taken (blocking, Duet seq961).** On real MySQL/MariaDB
-schemas the v9 caps were too low. Raised exactly as Duet
-tested in scratch, composite the same way (Duet had not
+**Taken (blocking, reviewer seq961).** On real MySQL/MariaDB
+schemas the v9 caps were too low. Raised exactly as reviewer
+tested in scratch, composite the same way (reviewer had not
 tested composite raised; the gate now does):
 
 - `MAX_TABLES` 1024 -> **8192** (tables held across the
@@ -1227,7 +1227,7 @@ constants (UTF-8 bounds, byte packing, 0600 file mode,
 256 KiB value / 384 KiB row caps, 1024 indexes/table,
 1024-byte names) are unchanged.
 
-**Taken (Dots seq959, non-blocking).** Diagnostic
+**Taken (reviewer seq959, non-blocking).** Diagnostic
 precedence: when the incoming snapshot is already at its
 4096 cap and the pre-pair union is also full, the refusal
 names the snapshot cap rather than the combined union
@@ -1261,7 +1261,7 @@ names refuses naming the new snapshot, both kinds.
   entries, 8193 descriptors held); 4097 config FKs
   refuse naming the 4096 config cap; **8192 tables**
   identical exit 0, **8193 tables** refuse naming 8192;
-  Duet scale shape **1500 tables + 2000 FKs** gives a
+  reviewer scale shape **1500 tables + 2000 FKs** gives a
   report with 3 renamed FKs and known counts
   (added/deleted/changed 1/2/5, unchanged 1493, rows
   1500/1499, orphans 0->5); README/help cap wording.
@@ -1292,7 +1292,7 @@ names refuses naming the new snapshot, both kinds.
   1500-table/2000-FK and at-cap shapes are synthetic
   hand-made streams (distinct child tables, one FK
   each, plus the two-FK children in the scale case).
-  Duet seq961's real-server result is Duet's, not rerun
+  Reviewer seq961's real-server result is reviewer's, not rerun
   here; composite at the raised caps is gate-tested
   synthetically, as above.
 - A mixed snapshot at both FK caps at once (4096
@@ -1305,7 +1305,7 @@ names refuses naming the new snapshot, both kinds.
 - `MAX_TABLES` is still the old+new+config union, not
   per snapshot: two disjoint 5000-table snapshots refuse
   on the union even though each side is under 8192.
-  That is the constant Duet tested, raised as-is;
+  That is the constant reviewer tested, raised as-is;
   per-snapshot table accounting was not taken.
 - Column caps are unchanged (65536 total, 4096/table):
   an 8192-table schema averaging over 8 columns/table

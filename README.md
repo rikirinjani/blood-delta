@@ -597,7 +597,7 @@ content. Odd-table data problems skip instead (above).
   or two, on one machine does not show Delta got faster,
   and none is claimed here. Delta is not
   faster than a plain dump differ and does not claim to be:
-  Duet's v4 measurement on the same 6,000,000-row
+  reviewer's v4 measurement on the same 6,000,000-row
   pair/machine/hour was a compare-step regression from 25 s
   (v3) to 30 s and 34 s (v4), whole pipeline 56 s against
   sql-splitter's 11 s on that pair, 25 MiB, 5.5 GB disk,
