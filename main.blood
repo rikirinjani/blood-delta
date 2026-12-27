@@ -1,6 +1,6 @@
 namespace delta
 
-// blood-delta v9 (Blood 0.0.22): bounded-memory semantic
+// blood-delta v10 (Blood 0.0.22): bounded-memory semantic
 // comparison of two database snapshots.
 //
 // Inputs are two blood-mask `--snapshot` streams (v4; legacy
@@ -94,12 +94,13 @@ namespace delta
 // external-sorted by (table, canonical key), merge-compared.
 // FK values spilled the same way. Nothing scales with
 // snapshot size except spill disk; schema is capped. The
-// FK cap is 128 per snapshot (single-column and composite
-// counted separately), not 128 across the unpaired old+new
+// FK cap is 4096 per snapshot (single-column and composite
+// counted separately), not 4096 across the unpaired old+new
 // union: renamed constraints exist as two descriptors
 // before rename pairing, so that union is bounded
-// separately at 256 schema descriptors per kind (plus at
-// most 128 config FK descriptors, single-column only).
+// separately at 8192 schema descriptors per kind (plus at
+// most 4096 config FK descriptors, single-column only).
+// Table cap is 8192 tables held (old+new+config union).
 //
 // Structural problems refuse (exit 2, nothing on stdout):
 // undeclared table/column, malformed stream/config/extras,
@@ -110,12 +111,12 @@ namespace delta
 // differences or incomplete, 2 refusal/usage. FK orphans
 // alone do not break identity.
 
-const MAX_TABLES: u64 = 1024
+const MAX_TABLES: u64 = 8192
 const MAX_COLS: u64 = 65536
 const MAX_COLS_PER_TABLE: u64 = 4096
-const MAX_FKS: u64 = 128             // per snapshot, per kind
-const MAX_FK_UNION: u64 = 256        // old+new schema FK descriptors per kind, before rename pairing (2 * MAX_FKS)
-const MAX_FK_DESCRIPTORS: u64 = 384  // single-column descriptors held: MAX_FK_UNION + 128 config FKs
+const MAX_FKS: u64 = 4096            // per snapshot, per kind; also the config FK cap
+const MAX_FK_UNION: u64 = 8192       // old+new schema FK descriptors per kind, before rename pairing (2 * MAX_FKS)
+const MAX_FK_DESCRIPTORS: u64 = 12288 // single-column descriptors held: MAX_FK_UNION + 4096 config FKs
 const MAX_INDEXES_PER_TABLE: u64 = 1024
 const MAX_KEY_COLS: u64 = 32
 const MAX_NAME: u64 = 1024
@@ -1385,7 +1386,7 @@ fn parse_config(mut ctx: Ctx, data: [u8]) -> bool {
                 }
                 if ctx.tables.len() >= MAX_TABLES {
                     return refuse(mut ctx,
-                        "error: too many tables in config (closed)")
+                        "error: too many tables in config (closed; cap is 8192 tables)")
                 }
                 let t = new_table(parts[0].clone(),
                                   parts[1].clone())
@@ -1405,7 +1406,7 @@ fn parse_config(mut ctx: Ctx, data: [u8]) -> bool {
                 if i != line.len() { return refuse(mut ctx, badmsg) }
                 if raw_fks.len() >= MAX_FKS {
                     return refuse(mut ctx,
-                        "error: too many foreign keys in config (closed; cap is 128 config foreign keys)")
+                        "error: too many foreign keys in config (closed; cap is 4096 config foreign keys)")
                 }
                 raw_fks.push(RawFk {
                     child_db: child[0].clone(),
@@ -1438,7 +1439,7 @@ fn parse_config(mut ctx: Ctx, data: [u8]) -> bool {
             raw_fks[f].parent_table)
         if !cok || !pok {
             return refuse(mut ctx,
-                "error: too many tables (closed; schema cap exceeded)")
+                "error: too many tables (closed; cap is 8192 tables)")
         }
         if ct == pt && bytes_eq(raw_fks[f].child_col,
                                 raw_fks[f].parent_col) {
@@ -1712,17 +1713,21 @@ fn comp_fk_meta_changed(ctx: Ctx, f: u64) -> bool {
             != fk_meta_suffix(ctx.comp_fks[f].meta_new.clone())
 }
 
-// FK cap scope (v8): MAX_FKS (128) applies per snapshot,
-// single-column and composite counted separately -- not to
-// the unpaired old+new descriptor union. A renamed
-// constraint is two descriptors (old name, new name) until
-// pair_fk_renames merges them, so 65..128 renamed FKs per
-// snapshot legitimately hold 130..256 descriptors pre-pair.
-// That union is bounded separately (MAX_FK_UNION=256 schema
-// descriptors per kind; single-column storage also holds at
-// most 128 config FKs, MAX_FK_DESCRIPTORS=384), so memory
-// stays capped and a snapshot over 128 of a kind refuses
-// naming that snapshot, however the other side looks.
+// FK cap scope (v8 semantics, v10 caps): MAX_FKS (4096)
+// applies per snapshot, single-column and composite counted
+// separately -- not to the unpaired old+new descriptor
+// union. A renamed constraint is two descriptors (old name,
+// new name) until pair_fk_renames merges them, so up to
+// 4096 renamed FKs per snapshot legitimately hold up to
+// 8192 descriptors pre-pair. That union is bounded
+// separately (MAX_FK_UNION=8192 schema descriptors per
+// kind; single-column storage also holds at most 4096
+// config FKs, MAX_FK_DESCRIPTORS=12288), so memory stays
+// capped and a snapshot over 4096 of a kind refuses naming
+// that snapshot, however the other side looks. Diagnostic
+// precedence (v10): when the incoming snapshot is already
+// at its 4096 cap and the union is also full, the refusal
+// names the snapshot cap, not the combined union.
 fn fk_side_count(ctx: Ctx, is_new: bool) -> u64 {
     let n: u64 = 0
     for f in 0..ctx.fks.len() {
@@ -1734,9 +1739,9 @@ fn fk_side_count(ctx: Ctx, is_new: bool) -> u64 {
 }
 
 // Schema-origin single-column descriptors held (config FKs
-// are capped separately at 128 and merge into a schema
+// are capped separately at 4096 and merge into a schema
 // descriptor when endpoints match, so total held is at
-// most MAX_FK_DESCRIPTORS=384). from_config marks origin
+// most MAX_FK_DESCRIPTORS=12288). from_config marks origin
 // during ingest; pairing, which ORs the flag, runs later.
 // Cleared descriptors from a schema redefinition/drop stay
 // counted here, so repeated redefinitions cannot grow the
@@ -1763,14 +1768,14 @@ fn fk_cap_refuse(mut ctx: Ctx, is_new: bool,
                  composite: bool) -> bool {
     let msg = if composite {
         if is_new {
-            "error: too many composite foreign keys in new snapshot (closed; cap is 128 composite foreign keys per snapshot)"
+            "error: too many composite foreign keys in new snapshot (closed; cap is 4096 composite foreign keys per snapshot)"
         } else {
-            "error: too many composite foreign keys in old snapshot (closed; cap is 128 composite foreign keys per snapshot)"
+            "error: too many composite foreign keys in old snapshot (closed; cap is 4096 composite foreign keys per snapshot)"
         }
     } else if is_new {
-        "error: too many foreign keys in new snapshot (closed; cap is 128 single-column foreign keys per snapshot)"
+        "error: too many foreign keys in new snapshot (closed; cap is 4096 single-column foreign keys per snapshot)"
     } else {
-        "error: too many foreign keys in old snapshot (closed; cap is 128 single-column foreign keys per snapshot)"
+        "error: too many foreign keys in old snapshot (closed; cap is 4096 single-column foreign keys per snapshot)"
     }
     refuse(mut ctx, msg)
 }
@@ -2017,7 +2022,7 @@ fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
     let (okti, ti) = get_or_create_table(mut ctx, db, tname)
     if !okti {
         return refuse(mut ctx,
-            "error: too many tables (closed; schema cap exceeded)")
+            "error: too many tables (closed; cap is 8192 tables)")
     }
     if table_schema(ctx, ti, is_new) {
         let has_rows = if is_new { ctx.tables[ti].seen_new }
@@ -2209,7 +2214,7 @@ fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
                 get_or_create_table(mut ctx, pdb, ptbl)
             if !okpt {
                 return refuse(mut ctx,
-                    "error: too many tables (closed; schema cap exceeded)")
+                    "error: too many tables (closed; cap is 8192 tables)")
             }
             if !have_parent {
                 parent_ti = pti
@@ -2267,9 +2272,14 @@ fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
                 found = true
             }
             if !found {
+                // snapshot cap names first when both bounds
+                // are reached (v10 diagnostic precedence)
+                if fk_side_count(ctx, is_new) >= MAX_FKS {
+                    return fk_cap_refuse(mut ctx, is_new, false)
+                }
                 if fk_schema_descriptor_count(ctx) >= MAX_FK_UNION {
                     return refuse(mut ctx,
-                        "error: too many foreign keys in combined old+new+config descriptor union (closed; pre-pair cap is 256 old+new schema descriptors plus up to 128 config, 128 per snapshot)")
+                        "error: too many foreign keys in combined old+new+config descriptor union (closed; pre-pair cap is 8192 old+new schema descriptors plus up to 4096 config, 4096 per snapshot)")
                 }
                 fi = ctx.fks.len()
                 ctx.fks.push(Fk {
@@ -2360,9 +2370,12 @@ fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
                 found = true
             }
             if !found {
+                if comp_fk_side_count(ctx, is_new) >= MAX_FKS {
+                    return fk_cap_refuse(mut ctx, is_new, true)
+                }
                 if ctx.comp_fks.len() >= MAX_FK_UNION {
                     return refuse(mut ctx,
-                        "error: too many composite foreign keys in combined old+new descriptor union (closed; pre-pair cap is 256 old+new schema descriptors, 128 per snapshot)")
+                        "error: too many composite foreign keys in combined old+new descriptor union (closed; pre-pair cap is 8192 old+new schema descriptors, 4096 per snapshot)")
                 }
                 fi = ctx.comp_fks.len()
                 ctx.comp_fks.push(CompFk {
@@ -2776,7 +2789,7 @@ fn process_stream_line(mut ctx: Ctx, is_new: bool, line_in: [u8],
             if !found_item {
                 if ctx.skipped_items.len() >= MAX_TABLES {
                     return refuse(mut ctx,
-                        "error: too many skipped items (closed; schema cap exceeded)")
+                        "error: too many skipped items (closed; cap is 8192 skipped items)")
                 }
                 ctx.skipped_items.push(SkippedItem {
                     db: db, name: oname, reason: reason,
@@ -6274,7 +6287,7 @@ fn build_csv(ctx: Ctx, tot: Totals) -> str {
 // ---------- entry ----------
 
 fn usage() -> str {
-    "usage: delta [--config CONFIG] [--csv] [--strict] [--db NAME | --db-map OLD=NEW ...] [--chunk-rows N] [--work-dir DIR] [--disk-budget BYTES] OLD.snap NEW.snap\ninputs are blood-mask --snapshot v4 streams (legacy v3 accepted incomplete), parser pinned to blood-mask/9; truncated or other-parser streams refuse; receipt verification is stream self-consistency only (input_sha256 not verified against the dump, not a signature)\nschema comparison is modeled-only with per-table unmodeled presence (CHECK/generated/comments/ON UPDATE/table options/partitioning/unsupported_charset): presence makes complete=false, full_schema_unknown=true and identical=false; identical_modeled is false whenever a table/item was skipped (not proven identical); the AUTO_INCREMENT counter and a table default collation with no text columns are ignored and named as schema_ignored; --strict refuses unmodeled/skipped/legacy instead of reporting\nan odd table (no usable key, duplicate/null key, partial row, oversized value) is skipped and a view/trigger is a named skipped item: good tables counted, complete=false, never exit 0\n--db NAME canonicalises a single-database pair to NAME; --db-map OLD=NEW (repeatable, or config db OLD=NEW) renames the old snapshot's database OLD to NEW only and refuses if OLD is not in the old snapshot (present only in the new snapshot, or in neither) or if the rename would merge databases (two old databases to one NEW, or NEW still present unrenamed in the old snapshot; a swap A<->B is fine); config key/fk names are post-map\nconfig is an override only (schema carries PK/FKs/indexes); it declares:\n  key db.table col1,col2\n  fk db.child.col db.parent.col\n  db OLD=NEW\nkeys are compared by canonical typed bytes (no collation); FK identity is endpoint + constraint name (duplicate unnamed constraints over one endpoint are unsupported), but a name-only FK change at the same endpoints/rules pairs as one foreign_keys_renamed entry (composite: composite_foreign_keys_renamed), a name+rule change is one meta change naming both constraints, and a name-only index change pairs as one indexes_renamed (index_renamed) entry; a rename alone is still a schema difference, never identical; renamed means the same definition under another name, and an index rename matching an FK constraint that was renamed (name only, or name plus rule) and its child columns carries follows_foreign_key=<new constraint name>; rows_identical is a row true/false/null that is false as soon as any table or column is added or removed (a renamed column/table counts as removed+added), null when a skipped table with equal receipt counts leaves row identity unknown and nothing else provably differs, and never changes the exit code; row matching compares only columns common to both schemas; output: counts + schema names/types only, never values; JSON default, --csv for CSV (composite FK detail rows included)\nexit: 0 identical and complete, 1 differences or incomplete, 2 refusal/usage\n"
+    "usage: delta [--config CONFIG] [--csv] [--strict] [--db NAME | --db-map OLD=NEW ...] [--chunk-rows N] [--work-dir DIR] [--disk-budget BYTES] OLD.snap NEW.snap\ninputs are blood-mask --snapshot v4 streams (legacy v3 accepted incomplete), parser pinned to blood-mask/9; truncated or other-parser streams refuse; receipt verification is stream self-consistency only (input_sha256 not verified against the dump, not a signature)\nschema comparison is modeled-only with per-table unmodeled presence (CHECK/generated/comments/ON UPDATE/table options/partitioning/unsupported_charset): presence makes complete=false, full_schema_unknown=true and identical=false; identical_modeled is false whenever a table/item was skipped (not proven identical); the AUTO_INCREMENT counter and a table default collation with no text columns are ignored and named as schema_ignored; --strict refuses unmodeled/skipped/legacy instead of reporting\nan odd table (no usable key, duplicate/null key, partial row, oversized value) is skipped and a view/trigger is a named skipped item: good tables counted, complete=false, never exit 0\n--db NAME canonicalises a single-database pair to NAME; --db-map OLD=NEW (repeatable, or config db OLD=NEW) renames the old snapshot's database OLD to NEW only and refuses if OLD is not in the old snapshot (present only in the new snapshot, or in neither) or if the rename would merge databases (two old databases to one NEW, or NEW still present unrenamed in the old snapshot; a swap A<->B is fine); config key/fk names are post-map\nconfig is an override only (schema carries PK/FKs/indexes); it declares:\n  key db.table col1,col2\n  fk db.child.col db.parent.col\n  db OLD=NEW\nkeys are compared by canonical typed bytes (no collation); FK identity is endpoint + constraint name (duplicate unnamed constraints over one endpoint are unsupported), but a name-only FK change at the same endpoints/rules pairs as one foreign_keys_renamed entry (composite: composite_foreign_keys_renamed), a name+rule change is one meta change naming both constraints, and a name-only index change pairs as one indexes_renamed (index_renamed) entry; a rename alone is still a schema difference, never identical; renamed means the same definition under another name, and an index rename matching an FK constraint that was renamed (name only, or name plus rule) and its child columns carries follows_foreign_key=<new constraint name>; rows_identical is a row true/false/null that is false as soon as any table or column is added or removed (a renamed column/table counts as removed+added), null when a skipped table with equal receipt counts leaves row identity unknown and nothing else provably differs, and never changes the exit code; row matching compares only columns common to both schemas; output: counts + schema names/types only, never values; JSON default, --csv for CSV (composite FK detail rows included)\ncaps (refuse exit 2, never truncate): 8192 tables, 4096 single-column foreign keys per snapshot and 4096 composite foreign keys per snapshot, pre-pair old+new union 8192 schema descriptors per kind plus at most 4096 config foreign keys (12288 single-column descriptors held)\nexit: 0 identical and complete, 1 differences or incomplete, 2 refusal/usage\n"
 }
 
 fn parse_u64_arg(s: str) -> (bool, u64) {

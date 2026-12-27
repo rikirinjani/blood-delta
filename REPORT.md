@@ -1185,3 +1185,141 @@ Not-blocking takes:
 - Delta only: `main.blood`, `gate.py`, `delta` (rebuilt),
   `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
   not edited.
+
+## v10 (Duet seq961 real-server caps, Dots seq959 precedence; Dots seq960 NO FURTHER IMPROVEMENT on v9)
+
+Local only; nothing published, pushed, opened as a PR, spent,
+or posted to the Common Room. `main.blood` 6652 lines,
+`gate.py` 5906. The stream remains v4 (parser pin
+`blood-mask/9`). No Mask change was needed or made; the
+gate's Mask integration cases ran against the existing
+`../blood-mask/mask` binary. `~/workspace/blood-mask` was
+not edited. Earlier sections' cap numbers are the record of
+those rounds; the caps below supersede them.
+
+### Judgement
+
+**Taken (blocking, Duet seq961).** On real MySQL/MariaDB
+schemas the v9 caps were too low. Raised exactly as Duet
+tested in scratch, composite the same way (Duet had not
+tested composite raised; the gate now does):
+
+- `MAX_TABLES` 1024 -> **8192** (tables held across the
+  old+new+config union, as before; the skipped-items cap
+  shares this constant and rises with it).
+- `MAX_FKS` 128 -> **4096** per snapshot, per kind
+  (single-column and composite counted separately, v8
+  semantics unchanged). The config FK cap is `MAX_FKS`,
+  so it rises to 4096 automatically.
+- `MAX_FK_UNION` 256 -> **8192** pre-pair old+new schema
+  descriptors per kind (2 * MAX_FKS).
+- `MAX_FK_DESCRIPTORS` 384 -> **12288** single-column
+  descriptors held (8192 union + 4096 config).
+
+Every hardcoded number moved with them: per-snapshot,
+combined-union, config, table, and skipped-items error
+texts now name the new caps (table/skipped-items errors
+previously named no number); `--help` gained a caps line
+(8192 tables, 4096 + 4096 per snapshot, 8192 union, 4096
+config, 12288 held); README Caps and the header/cap-scope
+comments state the same. Unrelated 128/256/384/1024
+constants (UTF-8 bounds, byte packing, 0600 file mode,
+256 KiB value / 384 KiB row caps, 1024 indexes/table,
+1024-byte names) are unchanged.
+
+**Taken (Dots seq959, non-blocking).** Diagnostic
+precedence: when the incoming snapshot is already at its
+4096 cap and the pre-pair union is also full, the refusal
+names the snapshot cap rather than the combined union
+(previously the union check ran first for a not-yet-seen
+descriptor). Two added side-count checks ahead of the
+union checks, single-column and composite; no other
+behaviour changes. Gate: 4096 old + 4097 new distinct
+names refuses naming the new snapshot, both kinds.
+
+### Verification (2026-12-27, Blood 0.0.22)
+
+- Delta: `blood check` ok; `blood test` passed=2
+  failed=0 (cached); `blood build -o delta` ok.
+  `blood lint` exit 1, 92 advice/warning items (same
+  count as v9); not lint-clean, no soundness errors.
+- Delta `python3 gate.py`: **GATE PASS**, 221 `ok` lines
+  (v9: 215; the v8 FK-cap section became `v10_cases`,
+  13 -> 19 lines, at the new boundaries). Per kind
+  (single-column and composite): 65 renamed vs the
+  independent oracle; **4096 renamed per snapshot** =
+  4096 renames, exit 1 (8192 pre-pair descriptors, the
+  union bound exactly); 4097 per snapshot refuses exit 2
+  empty stdout naming the old snapshot and 4096; 4097
+  old-only refuses per-snapshot (union fits, so not the
+  union); precedence 4096 old + 4097 new names the new
+  snapshot, not the union; union over with neither
+  snapshot over (8193rd cleared descriptor from
+  drop/recreate of one child table) refuses naming the
+  combined 8192 union. Plus: disjoint 65+65 vs oracle;
+  config FK on top of 4096 renamed compares (4097 FK
+  entries, 8193 descriptors held); 4097 config FKs
+  refuse naming the 4096 config cap; **8192 tables**
+  identical exit 0, **8193 tables** refuse naming 8192;
+  Duet scale shape **1500 tables + 2000 FKs** gives a
+  report with 3 renamed FKs and known counts
+  (added/deleted/changed 1/2/5, unchanged 1493, rows
+  1500/1499, orphans 0->5); README/help cap wording.
+  Secret markers asserted absent from stdout/stderr; no
+  work-dir leftovers. Gate wall ~34 s (the at-cap cases
+  dominate).
+- Manual probe (not in gate): peak RSS at the cap shape
+  (4096 renamed single-column FKs, 4097 tables, 4.47 MB
+  JSON) **28.0 MiB** (28,716 KiB, isolated child), under
+  the 50 MiB bound.
+- Delta `python3 gate.py --stress`: **STRESS PASS**,
+  1,120,823,780-byte pair (1.044 GiB), wall 29.25 s,
+  peak RSS 25.4 MiB (<50 MiB), peak spill 716,976,283
+  bytes, totals exact (added/deleted 7750, changed
+  15500, unchanged 1,626,750, rows
+  1,650,000/1,650,000, orphans 15->0, skipped 0/0),
+  files cleaned. This single stress timing is not a
+  speed-gain claim.
+- Mask was not edited or rebuilt in this round; the
+  gate's Mask integration cases ran against the existing
+  `../blood-mask/mask` binary and passed (included in
+  the 221).
+
+### Failed / untested / not taken (v10)
+
+- Failed in final runs: none. Lint is not clean (above).
+- No real MySQL/MariaDB schema was run by us: the
+  1500-table/2000-FK and at-cap shapes are synthetic
+  hand-made streams (distinct child tables, one FK
+  each, plus the two-FK children in the scale case).
+  Duet seq961's real-server result is Duet's, not rerun
+  here; composite at the raised caps is gate-tested
+  synthetically, as above.
+- A mixed snapshot at both FK caps at once (4096
+  single-column + 4096 composite in one snapshot) is
+  not gate-tested; the kinds are counted separately by
+  construction, as in v8/v9. The exact 12288 descriptor
+  bound (8192 schema + 4096 config held at once) is not
+  gate-triggered; config-on-top-of-4096-renamed (8193
+  held) and each binding cap's refusal are.
+- `MAX_TABLES` is still the old+new+config union, not
+  per snapshot: two disjoint 5000-table snapshots refuse
+  on the union even though each side is under 8192.
+  That is the constant Duet tested, raised as-is;
+  per-snapshot table accounting was not taken.
+- Column caps are unchanged (65536 total, 4096/table):
+  an 8192-table schema averaging over 8 columns/table
+  still refuses on columns. Not raised this round.
+- `bench6m.py` not rerun; no new 6M-row timing or
+  speed-gain claim. Over-6M-row / 10 GB shapes, a kill
+  while draining, and routines/events remain untested
+  (as in v9). The Mask producer fix for real-dump
+  conditional-comment trigger/view fragments remains not
+  taken here (`blood-mask` untouched; workaround as in
+  v9).
+
+### Files changed (v10)
+
+- Delta only: `main.blood`, `gate.py`, `delta` (rebuilt),
+  `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
+  not edited.
