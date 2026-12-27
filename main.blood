@@ -1,6 +1,6 @@
 namespace delta
 
-// blood-delta v6 (Blood 0.0.22): bounded-memory semantic
+// blood-delta v7 (Blood 0.0.22): bounded-memory semantic
 // comparison of two database snapshots.
 //
 // Inputs are two blood-mask `--snapshot` streams (v4; legacy
@@ -33,7 +33,23 @@ namespace delta
 // skipped table/item makes it false (not proven identical),
 // even if the receipt row counts happen to match; when the
 // receipt counts differ the skipped entry says the rows
-// provably differ. Views/triggers arrive as !skip lines and
+// provably differ. rows_identical is the row-only
+// tri-state, independent of schema: true when
+// added+deleted+changed==0 and no table was skipped,
+// false when those counts are nonzero or a skipped
+// table's receipt row counts differ (rows provably
+// differ), null when a table was skipped with equal
+// receipt counts and nothing else provably differs
+// (contents not compared, so row identity is unknown).
+// It never changes the exit code: a schema-only rename
+// exits 1 with rows_identical=true. "Renamed" means the
+// same definition under another name (FK: same endpoints
+// and rules; index: same kind and definition); an index
+// rename whose old/new names and key columns match a
+// renamed FK constraint on the same table carries
+// follows_foreign_key=<new name>, so one server
+// renumbering is not read as two unrelated changes.
+// Views/triggers arrive as !skip lines and
 // a utf8mb3/latin1 table carries the unsupported_charset
 // extras token and is skipped: named, complete=false, the
 // good tables still counted. The AUTO_INCREMENT counter and
@@ -4475,7 +4491,105 @@ struct IdxDiff { ti: u64, desc: str }
 struct IdxRename {
     ti: u64, old_desc: str, new_desc: str,
     old_name: Vec<u8>, new_name: Vec<u8>,
-    old_named: bool, new_named: bool
+    old_named: bool, new_named: bool,
+    // v7: when this index rename is the backing index of a
+    // renamed FK constraint (same table, index old/new
+    // names equal the constraint old/new names, index key
+    // columns equal the FK child columns in order), the
+    // new constraint name; follows_known=false otherwise
+    // (JSON null). One server renumbering then reads as
+    // one FK rename plus its following index rename, not
+    // two unrelated changes. Still exactly one entry each.
+    follows: Vec<u8>, follows_known: bool
+}
+
+// Plain key columns of an index descriptor
+// "kind:name:part,part[:...]": each part a column-name
+// hex, optionally suffixed " desc". A prefix "(n)", a
+// functional part, or any other part shape is not a
+// plain column list and returns ok=false.
+fn idx_columns(desc: str) -> (bool, Vec<Vec<u8>>) {
+    let cols: Vec<Vec<u8>> = []
+    let b = std.bytes.of_str(desc)
+    let c1: u64 = 0
+    while c1 < b.len() && b[c1] != 58 { c1 += 1 }
+    if c1 >= b.len() { return (false, cols) }
+    let c2 = c1 + 1
+    while c2 < b.len() && b[c2] != 58 { c2 += 1 }
+    if c2 >= b.len() { return (false, cols) }
+    let pend = c2 + 1
+    while pend < b.len() && b[pend] != 58 { pend += 1 }
+    let parts = b[c2 + 1..pend]
+    if parts.len() == 0 { return (false, cols) }
+    let ps: Vec<u64> = []
+    let pe: Vec<u64> = []
+    split_ranges(parts, 44, mut ps, mut pe)
+    if ps.len() == 0 { return (false, cols) }
+    for e in 0..ps.len() {
+        let part = parts[ps[e]..pe[e]]
+        let plen = part.len()
+        if plen > 5 && eq_ascii(part[plen - 5..plen], " desc") {
+            plen -= 5
+        }
+        for k in 0..plen {
+            if part[k] == 40 || part[k] == 32
+                || part[k] == 58 {
+                return (false, cols)
+            }
+        }
+        let (okn, cname) = decode_name(part[0..plen])
+        if !okn { return (false, cols) }
+        cols.push(cname)
+    }
+    (true, cols)
+}
+
+fn cols_equal(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !bytes_eq(a[i], b[i]) { return false }
+    }
+    true
+}
+
+// The new constraint name when an index rename follows a
+// renamed FK (single or composite) on the same table:
+// index old/new names equal constraint old/new names and
+// the index key columns equal the FK child columns.
+fn idx_follows_fk(ctx: Ctx, ti: u64, old_name: Vec<u8>,
+                  old_named: bool, new_name: Vec<u8>,
+                  new_named: bool, desc: str)
+        -> (bool, Vec<u8>) {
+    let empty: Vec<u8> = []
+    if !old_named || !new_named || old_name.len() == 0
+        || new_name.len() == 0 {
+        return (false, empty)
+    }
+    let (okc, cols) = idx_columns(desc)
+    if !okc { return (false, empty) }
+    for f in 0..ctx.fks.len() {
+        if ctx.fks[f].child_table == ti
+            && fk_is_renamed(ctx, f)
+            && bytes_eq(ctx.fks[f].name_old, old_name)
+            && bytes_eq(ctx.fks[f].name_new, new_name) {
+            let child: Vec<Vec<u8>> =
+                [ctx.fks[f].child_col.clone()]
+            if cols_equal(cols, child) {
+                return (true, new_name.clone())
+            }
+        }
+    }
+    for f in 0..ctx.comp_fks.len() {
+        if ctx.comp_fks[f].child_table == ti
+            && comp_fk_is_renamed(ctx, f)
+            && bytes_eq(ctx.comp_fks[f].name_old, old_name)
+            && bytes_eq(ctx.comp_fks[f].name_new, new_name)
+            && cols_equal(cols,
+                          ctx.comp_fks[f].child_cols.clone()) {
+            return (true, new_name.clone())
+        }
+    }
+    (false, empty)
 }
 
 // Parse "kind:name_hex_or_-:rest" into (ok, named, name,
@@ -4592,6 +4706,12 @@ fn idx_pairing(ctx: Ctx)
             }
             if have_best {
                 paired_new[best] = true
+                let (follows_known, follows) = idx_follows_fk(
+                    ctx, ti, left_old[oi].name.clone(),
+                    left_old[oi].named,
+                    left_new[best].name.clone(),
+                    left_new[best].named,
+                    left_old[oi].desc.clone())
                 table_renamed.push(IdxRename {
                     ti: ti,
                     old_desc: left_old[oi].desc.clone(),
@@ -4599,7 +4719,9 @@ fn idx_pairing(ctx: Ctx)
                     old_name: left_old[oi].name.clone(),
                     new_name: left_new[best].name.clone(),
                     old_named: left_old[oi].named,
-                    new_named: left_new[best].named
+                    new_named: left_new[best].named,
+                    follows: follows,
+                    follows_known: follows_known
                 })
             } else {
                 table_removed.push(left_old[oi].desc.clone())
@@ -4706,6 +4828,8 @@ struct Totals {
     fk_renamed: u64, comp_fk_renamed: u64, idx_renamed: u64,
     skipped_tables: u64, skipped_items: u64,
     identical: bool, identical_modeled: bool,
+    // rows_identical tri-state: 1 true, 0 false, 2 null
+    rows_identical: u64,
     complete: bool, full_schema_unknown: bool
 }
 
@@ -4726,6 +4850,7 @@ fn compute_totals(ctx: Ctx) -> Totals {
                      idx_renamed: 0, skipped_tables: 0,
                      skipped_items: 0,
                      identical: true, identical_modeled: true,
+                     rows_identical: 1,
                      complete: true, full_schema_unknown: false }
     for i in 0..ctx.tables.len() {
         t.added += ctx.tables[i].added
@@ -4864,6 +4989,28 @@ fn compute_totals(ctx: Ctx) -> Totals {
         && t.engines_changed == 0
         && t.fk_meta_changed + t.comp_fk_meta_changed == 0
         && t.fk_renamed + t.comp_fk_renamed + t.idx_renamed == 0
+    // rows_identical (v7): row-only tri-state, no
+    // exit-code effect. False when compared rows provably
+    // differ (added/deleted/changed) or a skipped table's
+    // receipt counts differ; null when a table was skipped
+    // with equal receipt counts and nothing provably
+    // differs (skipped contents were not compared); true
+    // otherwise, including a schema-only rename and
+    // unmodeled presence with equal compared rows. Skipped
+    // items (view/trigger definitions) do not make table
+    // rows unknown.
+    let rows_provably_differ =
+        t.added + t.deleted + t.changed > 0
+    for i in 0..ctx.tables.len() {
+        if ctx.tables[i].skipped
+            && ctx.tables[i].rows_old
+                != ctx.tables[i].rows_new {
+            rows_provably_differ = true
+        }
+    }
+    t.rows_identical = if rows_provably_differ { 0 }
+        else if t.skipped_tables > 0 { 2 }
+        else { 1 }
     t.identical = t.identical_modeled && t.complete
     t
 }
@@ -4873,6 +5020,10 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
     s.push(if tot.identical { "true" } else { "false" })
     s.push(",\"identical_modeled\":")
     s.push(if tot.identical_modeled { "true" } else { "false" })
+    s.push(",\"rows_identical\":")
+    s.push(if tot.rows_identical == 1 { "true" }
+           else if tot.rows_identical == 0 { "false" }
+           else { "null" })
     s.push(",\"complete\":")
     s.push(if tot.complete { "true" } else { "false" })
     s.push(",\"full_schema_unknown\":")
@@ -5456,6 +5607,12 @@ fn build_json(ctx: Ctx, tot: Totals) -> str {
         s.push(",\"new_index\":")
         json_name(mut s, std.bytes.of_str(
             idx_renamed_list[j].new_desc.clone()))
+        s.push(",\"follows_foreign_key\":")
+        if idx_renamed_list[j].follows_known {
+            json_name(mut s, idx_renamed_list[j].follows)
+        } else {
+            s.push("null")
+        }
         s.push("}")
     }
     s.push("]},\"skipped_tables\":[")
@@ -5617,6 +5774,14 @@ fn build_csv(ctx: Ctx, tot: Totals) -> str {
     csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
             "identical_modeled",
             if tot.identical_modeled { 1 } else { 0 })
+    // rows_identical tri-state in CSV: value 1/0 plus an
+    // unknown flag (JSON null when unknown=1)
+    csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
+            "rows_identical",
+            if tot.rows_identical == 1 { 1 } else { 0 })
+    csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
+            "rows_identical_unknown",
+            if tot.rows_identical == 2 { 1 } else { 0 })
     csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
             "complete", if tot.complete { 1 } else { 0 })
     csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
@@ -5875,6 +6040,13 @@ fn build_csv(ctx: Ctx, tot: Totals) -> str {
                                idx_renamed_list[j].new_name,
                                idx_renamed_list[j].new_named),
                 1)
+        if idx_renamed_list[j].follows_known {
+            csv_row(mut s,
+                    "schema_index_renamed_follows_foreign_key",
+                    ctx.tables[ti].db, ctx.tables[ti].name,
+                    empty, empty, empty, empty,
+                    name_str(idx_renamed_list[j].follows), 1)
+        }
     }
     // composite FK schema detail (Dots v4: CSV must carry
     // the same composite FK change JSON does, not only a
@@ -5984,7 +6156,7 @@ fn build_csv(ctx: Ctx, tot: Totals) -> str {
 // ---------- entry ----------
 
 fn usage() -> str {
-    "usage: delta [--config CONFIG] [--csv] [--strict] [--db NAME | --db-map OLD=NEW ...] [--chunk-rows N] [--work-dir DIR] [--disk-budget BYTES] OLD.snap NEW.snap\ninputs are blood-mask --snapshot v4 streams (legacy v3 accepted incomplete), parser pinned to blood-mask/9; truncated or other-parser streams refuse; receipt verification is stream self-consistency only (input_sha256 not verified against the dump, not a signature)\nschema comparison is modeled-only with per-table unmodeled presence (CHECK/generated/comments/ON UPDATE/table options/partitioning/unsupported_charset): presence makes complete=false, full_schema_unknown=true and identical=false; identical_modeled is false whenever a table/item was skipped (not proven identical); the AUTO_INCREMENT counter and a table default collation with no text columns are ignored and named as schema_ignored; --strict refuses unmodeled/skipped/legacy instead of reporting\nan odd table (no usable key, duplicate/null key, partial row, oversized value) is skipped and a view/trigger is a named skipped item: good tables counted, complete=false, never exit 0\n--db NAME canonicalises a single-database pair to NAME; --db-map OLD=NEW (repeatable, or config db OLD=NEW) renames the old snapshot's database OLD to NEW only and refuses if OLD is not in the old snapshot (present only in the new snapshot, or in neither) or if the rename would merge databases (two old databases to one NEW, or NEW still present unrenamed in the old snapshot; a swap A<->B is fine); config key/fk names are post-map\nconfig is an override only (schema carries PK/FKs/indexes); it declares:\n  key db.table col1,col2\n  fk db.child.col db.parent.col\n  db OLD=NEW\nkeys are compared by canonical typed bytes (no collation); FK identity is endpoint + constraint name (duplicate unnamed constraints over one endpoint are unsupported), but a name-only FK change at the same endpoints/rules pairs as one foreign_keys_renamed entry (composite: composite_foreign_keys_renamed), a name+rule change is one meta change naming both constraints, and a name-only index change pairs as one indexes_renamed (index_renamed) entry; a rename alone is still a schema difference, never identical; output: counts + schema names/types only, never values; JSON default, --csv for CSV (composite FK detail rows included)\nexit: 0 identical and complete, 1 differences or incomplete, 2 refusal/usage\n"
+    "usage: delta [--config CONFIG] [--csv] [--strict] [--db NAME | --db-map OLD=NEW ...] [--chunk-rows N] [--work-dir DIR] [--disk-budget BYTES] OLD.snap NEW.snap\ninputs are blood-mask --snapshot v4 streams (legacy v3 accepted incomplete), parser pinned to blood-mask/9; truncated or other-parser streams refuse; receipt verification is stream self-consistency only (input_sha256 not verified against the dump, not a signature)\nschema comparison is modeled-only with per-table unmodeled presence (CHECK/generated/comments/ON UPDATE/table options/partitioning/unsupported_charset): presence makes complete=false, full_schema_unknown=true and identical=false; identical_modeled is false whenever a table/item was skipped (not proven identical); the AUTO_INCREMENT counter and a table default collation with no text columns are ignored and named as schema_ignored; --strict refuses unmodeled/skipped/legacy instead of reporting\nan odd table (no usable key, duplicate/null key, partial row, oversized value) is skipped and a view/trigger is a named skipped item: good tables counted, complete=false, never exit 0\n--db NAME canonicalises a single-database pair to NAME; --db-map OLD=NEW (repeatable, or config db OLD=NEW) renames the old snapshot's database OLD to NEW only and refuses if OLD is not in the old snapshot (present only in the new snapshot, or in neither) or if the rename would merge databases (two old databases to one NEW, or NEW still present unrenamed in the old snapshot; a swap A<->B is fine); config key/fk names are post-map\nconfig is an override only (schema carries PK/FKs/indexes); it declares:\n  key db.table col1,col2\n  fk db.child.col db.parent.col\n  db OLD=NEW\nkeys are compared by canonical typed bytes (no collation); FK identity is endpoint + constraint name (duplicate unnamed constraints over one endpoint are unsupported), but a name-only FK change at the same endpoints/rules pairs as one foreign_keys_renamed entry (composite: composite_foreign_keys_renamed), a name+rule change is one meta change naming both constraints, and a name-only index change pairs as one indexes_renamed (index_renamed) entry; a rename alone is still a schema difference, never identical; renamed means the same definition under another name, and an index rename matching a renamed FK constraint name and child columns carries follows_foreign_key=<new constraint name>; rows_identical is a row-only true/false/null (null when a skipped table with equal receipt counts leaves row identity unknown) and never changes the exit code; output: counts + schema names/types only, never values; JSON default, --csv for CSV (composite FK detail rows included)\nexit: 0 identical and complete, 1 differences or incomplete, 2 refusal/usage\n"
 }
 
 fn parse_u64_arg(s: str) -> (bool, u64) {

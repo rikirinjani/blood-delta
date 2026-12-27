@@ -747,3 +747,156 @@ Dots seq 898:
 - Delta only: `main.blood`, `gate.py`, `delta` (rebuilt),
   `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
   not edited.
+
+## v7 (Duet seq 913; Dots quota depleted, Duet only)
+
+Local only; nothing published, pushed, opened as a PR, spent,
+or posted to the Common Room. `main.blood` 6521 lines,
+`gate.py` 5133. The stream remains v4 (parser pin
+`blood-mask/9`). No Mask change was needed or made for the
+points below: the gate's Mask-DDL cases (backing index
+renamed with its FK, KEY lines reordered) pass through the
+unmodified producer. Note: by the time this round ran, the
+room table's Duet entry had been superseded by seq 924
+(review of v6 commit dec2c80 on real MySQL 8.0.46 /
+MariaDB 10.11.14 dumps), which confirms the rename and
+KEY-order behaviour, calls `rows_identical` optional, and
+leaves one Mask producer fix (below, not taken here).
+
+### Judgement
+
+1. **Taken (1a).** An index rename that is the backing
+   index of a renamed FK constraint is marked as following
+   it: same table, index old/new names equal the constraint
+   old/new names, and the index plain key columns (in
+   order, `desc` suffix allowed, prefix/functional parts
+   excluded) equal the FK child columns. The
+   `indexes_renamed` entry then carries
+   `follows_foreign_key: "<new constraint name>"` (JSON;
+   `null` otherwise), and CSV adds a
+   `schema_index_renamed_follows_foreign_key` row with the
+   new constraint name as metric. Composite FKs follow the
+   same rule with their child column list. Gate, synthetic
+   and through real Mask DDL: `c2_ibfk_1` -> `c2_ibfk_3` on
+   both constraint and backing KEY gives exactly 1
+   `foreign_keys_renamed` + 1 `indexes_renamed` with
+   `follows_foreign_key=c2_ibfk_3`, 0 added/removed,
+   orphans 1/1, JSON and CSV; negatives (names match but
+   columns differ; columns match but index names differ)
+   give `follows_foreign_key: null`; composite backing
+   index follows too. The independent Python oracle
+   implements the same matching.
+2. **Taken (1b, gate).** Only the KEY lines in another
+   order is identical, exit 0: gate-covered synthetically
+   (index descriptors reversed) and through Mask DDL (two
+   `KEY` lines swapped), `identical: true`,
+   `rows_identical: true`, no index added/removed/renamed.
+   No code change was needed; indexes already diff as a
+   multiset.
+3. **Taken (2).** `rows_identical` tri-state, row-only,
+   no exit-code change. JSON top-level `true`/`false`/
+   `null`; CSV total rows `rows_identical` (1/0) plus
+   `rows_identical_unknown` (1 exactly when JSON is null).
+   True: added+deleted+changed = 0 and no table skipped
+   (a schema-only rename and unmodeled presence with equal
+   compared rows exit 1 with `rows_identical: true`; a
+   skipped view/trigger item does not make table rows
+   unknown). False: compared rows provably differ, or a
+   skipped table's receipt row counts differ, or a good
+   table provably changed beside an equal-count skipped
+   table. Null: a table was skipped with equal receipt
+   counts and nothing else provably differs (skipped
+   contents not compared, row identity unknown). Gate
+   matrix covers all of these against the oracle, with
+   exit codes unchanged in every case.
+4. **Taken (3).** README states the definition plainly:
+   "renamed" means the same definition under another name
+   (other name, same definition) — FK same endpoints and
+   rules, index same kind and definition — and `--help`
+   says the same. Gate checks both wordings.
+5. **Taken (4).** No speed-gain claim from single runs:
+   README (intro and Limits) and this report make no such
+   claim; a single timing, or two, on one machine is not
+   evidence Delta got faster. The standing figures remain
+   Duet's v4 measurement (whole pipeline 56 s against
+   sql-splitter's 11 s on the 6,000,000-row pair) and
+   Delta is not faster than a plain dump differ. A gate
+   check guards the wording. `bench6m.py` was not rerun
+   and no new speed number is claimed.
+
+### Verification (2026-12-27, Blood 0.0.22)
+
+- Delta: `blood check` ok; `blood test` passed=2 failed=0
+  (cached); `blood build -o delta` ok. `blood lint` exit 1,
+  91 advice items (70 needless-clone, 9 clone-in-loop, 6
+  manual-for-else, 4 bool-param-flag, 1 indexed-for-mut, 1
+  unwired-export); not lint-clean, no soundness errors.
+- Delta `python3 gate.py`: **GATE PASS**, 196 `ok` lines
+  (v6: 188; +8 v7 lines: follows exactly 1+1 JSON+CSV,
+  follows negatives, composite follows, KEY-order
+  synthetic, `rows_identical` matrix, Mask-DDL follows,
+  Mask-DDL KEY order, README/help wording). The oracle now
+  implements `rows_identical` and `follows_foreign_key`, so
+  every oracle-compared case in the gate also checks the
+  new fields. Secret markers asserted absent from
+  stdout/stderr; no work-dir leftovers.
+- Delta `python3 gate.py --stress`: **STRESS PASS**,
+  1,120,823,780-byte pair (1.044 GiB), wall 25.35 s, peak
+  RSS 25.3 MiB (<50 MiB), peak spill 716,976,283 bytes,
+  totals exact (added/deleted 7750, changed 15500,
+  unchanged 1,626,750, rows 1,650,000/1,650,000, orphans
+  15→0, skipped 0/0), files cleaned. This single stress
+  timing is not a speed-gain claim (point 5).
+- Mask was not edited or rebuilt in this round; the
+  gate's Mask integration cases ran against the existing
+  `../blood-mask/mask` binary and passed.
+
+### Failed / untested / not taken (v7)
+
+- Failed in final runs: none. Lint is not clean (above).
+- **Mask producer fix from Duet seq 924 not taken here**
+  (outside Delta; producer change needed, reported to the
+  parent instead of editing `blood-mask`): on real
+  mysqldump/mariadb-dump output, `mask --snapshot` still
+  refuses (exit 2, "conditional view/routine/SET
+  fragment") the lines servers write around a view or
+  trigger — `/*!50001 DROP VIEW IF EXISTS ... */`, the
+  multi-line stand-in `CREATE VIEW`, the
+  `/*!50001/50003 SET @saved_... */` save/restore lines,
+  `SET sql_mode`, and the split
+  `/*!50003 CREATE*/ /*!50017 DEFINER=...*/ /*!50003
+  TRIGGER ... */;;` form. Duet's checks for that fix:
+  table+view+trigger dumps exit 1 with both named once in
+  `skipped_items` (view appears twice in the dump: watch
+  for a double entry), no body text anywhere, a following
+  table's `'a\\b'` value still read right (trigger-block
+  sql_mode must not leak), unknown `/*!` lines still
+  refuse. Until then the workaround Duet measured is
+  `--skip-triggers` plus `--ignore-table` per view.
+- No real MySQL/MariaDB server dump or load by us in this
+  round: the follows/KEY-order forms are synthetic
+  server-shaped DDL through Mask's parser plus hand-made
+  streams. Duet seq 924's real-server results (renames
+  exactly 1+1, KEY order identical, counts equal to SQL)
+  are Duet's, not rerun here.
+- `follows_foreign_key` matching is exact-name plus
+  plain-column equality: a backing index with a prefix
+  length or functional part, or an index renamed to a
+  different name than its constraint, reports `null`
+  (still exactly one rename each). A genuinely dropped
+  plus genuinely created constraint/index pair remains
+  indistinguishable from renames, as in v6.
+- `rows_identical: true` covers compared table rows on
+  common columns; schema differences (including an added
+  column) are reported separately and still exit 1.
+  Skipped-table contents, view/trigger definitions, and
+  unmodeled contents remain not compared, as before.
+- `bench6m.py` not rerun; no new 6M-row timing claimed.
+  Over-6M-row / 10 GB shapes, a kill while draining, and
+  routines/events remain untested (as in v6).
+
+### Files changed (v7)
+
+- Delta only: `main.blood`, `gate.py`, `delta` (rebuilt),
+  `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
+  not edited.

@@ -1,7 +1,7 @@
 # blood-delta
 
 Bounded-memory semantic comparison of two database snapshots, in
-Blood 0.0.22. Local only; not published. This is Delta v6; the
+Blood 0.0.22. Local only; not published. This is Delta v7; the
 stream format remains v4, with the v5 `!skip` line and
 `unsupported_charset` extras token described below.
 
@@ -10,7 +10,10 @@ Delta is **not faster** than a plain dump differ: on the
 56 s where sql-splitter took 11 s on the same pair. Its
 strength is schema detail, exact bytes, and few false
 changes — modelled schema, receipt-sealed streams, and
-canonical typed equality — not speed.
+canonical typed equality — not speed. **No speed-gain claim
+is made from single runs** (or from any run so
+far): a single timing, or a pair of timings, on one
+machine is not evidence Delta got faster.
 
 **Design decision:** the inputs are two blood-mask `--snapshot`
 streams (v4; legacy v3 accepted as incomplete, parser pinned to
@@ -82,6 +85,23 @@ are ignored by choice; every report names that choice as
 "table_default_collation_without_text_columns"]` (CSV meta rows
 `ignored_auto_increment_counter` and
 `ignored_table_default_collation_without_text_columns`).
+
+`rows_identical` is the row-only verdict, independent of
+schema, and it never changes the exit code. It is **true**
+when added+deleted+changed is 0 and no table was skipped
+(so a schema-only rename, or unmodeled presence with equal
+compared rows, exits 1 with `rows_identical: true`);
+**false** when compared rows provably differ
+(added/deleted/changed nonzero) or a skipped table's
+receipt row counts differ; **null** when a table was
+skipped with equal receipt counts and nothing else
+provably differs — the skipped contents were not compared,
+so row identity is unknown, not proven. A skipped
+view/trigger item does not make table rows unknown: with
+equal compared table rows `rows_identical` stays true
+(while `identical`/`identical_modeled` are false). CSV
+carries it as total rows `rows_identical` (1/0) plus
+`rows_identical_unknown` (1 exactly when JSON is null).
 
 ## Keys, odd tables
 
@@ -216,7 +236,11 @@ another parser or version (including v2) refuses exit 2.
   columns plus constraint name**, for single-column and
   composite FKs: two named constraints over identical endpoint
   columns are two FKs, and an action change under the same
-  name is meta-changed for that constraint only. A name-only
+  name is meta-changed for that constraint only.
+  **"Renamed" means the same definition under another
+  name** (other name, same definition): for an FK, the
+  same endpoints and rules; for an index, the same kind
+  and definition (below). A name-only
   change at the same endpoints and rules — a server
   renumbering `c2_ibfk_1` to `c2_ibfk_3` — is not a lost plus
   a gained relation: old-only and new-only constraints at one
@@ -278,7 +302,24 @@ another parser or version (including v2) refuses exit 2.
   as a `schema_index_renamed` CSV row; it still makes the
   schemas differ (`identical: false`), and only unpaired
   indexes are added/removed. Inline `UNIQUE` and table-level
-  unnamed `UNIQUE KEY` canonicalise alike.
+  unnamed `UNIQUE KEY` canonicalise alike. Only the KEY
+  lines in another order is not a change at all: indexes
+  diff as a multiset, so a KEY-order-only pair is
+  identical, exit 0. When an index rename is the backing
+  index of a renamed FK constraint — same table, the
+  index old/new names equal the constraint old/new names,
+  and the index key columns (plain parts, in order) equal
+  the FK child columns — the `indexes_renamed` entry
+  carries `follows_foreign_key: "<new constraint name>"`
+  (JSON; `null` otherwise; CSV adds a
+  `schema_index_renamed_follows_foreign_key` row with the
+  new constraint name as metric). A server renumbering
+  its FK and the FK's backing index together therefore
+  reports exactly one `foreign_keys_renamed` plus one
+  `indexes_renamed` marked as following it, not two
+  unrelated changes; a name or column mismatch leaves
+  `follows_foreign_key: null`. Composite FKs follow the
+  same rule with their child column list.
 - Value `kind` is `string`, `bytes`, `number`, `bool`, `null`,
   or `default` (see typed equality below).
 - The `!receipt` is the final line and seals the stream:
@@ -306,7 +347,8 @@ another parser or version (including v2) refuses exit 2.
 ## What it reports
 
 Counts and schema names only — **never original values**.
-JSON carries `identical`, `identical_modeled`, `complete`,
+JSON carries `identical`, `identical_modeled`,
+`rows_identical` (true/false/null, above), `complete`,
 `full_schema_unknown`, `stream_version` (max of the two),
 `stream_versions`, `inputs_complete: true`, `strict`,
 `receipt_verification`/`receipt_scope`, `parser_pin`,
@@ -332,7 +374,9 @@ value-equality statement, and both parser identifiers, plus:
   `composite_foreign_key_meta_changed` (also naming both
   constraints when the name changed with the rule),
   `indexes_added`/`indexes_removed`/`indexes_renamed`
-  (both index names and descriptors);
+  (both index names and descriptors, plus
+  `follows_foreign_key` — the new constraint name when the
+  index rename follows an FK rename, else `null`);
 - `skipped_tables` (db, table, reason, receipt rows,
   `row_counts_differ`, `note`) and `skipped_items` (db, name,
   reason, `present_old`, `present_new`); totals include both
@@ -351,13 +395,17 @@ value-equality statement, and both parser identifiers, plus:
 
 CSV carries the same counts plus meta rows (including
 `stream_version`, `strict`, and the two `ignored_*` rows) and
-total rows for `identical_modeled`, `complete`,
+total rows for `identical_modeled`, `rows_identical` /
+`rows_identical_unknown`, `complete`,
 `full_schema_unknown`, `skipped_tables`, `skipped_items`,
 per-table `skipped`, `schema_unmodeled_old`/
 `schema_unmodeled_new`, `schema_column_order_changed`,
 `schema_engine_changed`, `schema_fk_meta_changed`,
 `schema_fk_renamed` (metric `old->new`),
-`schema_index_renamed` (metric `old->new`), `skipped_table`,
+`schema_index_renamed` (metric `old->new`),
+`schema_index_renamed_follows_foreign_key` (metric = new
+constraint name, only when the index rename follows an FK
+rename), `skipped_table`,
 `skipped_table_row_counts_differ`, and
 `skipped_item`/`skipped_item_present_old`/
 `skipped_item_present_new` rows. Composite FK schema changes
@@ -490,8 +538,11 @@ content. Odd-table data problems skip instead (above).
   and the good table is compared. A truncated drained
   line, a malformed overlong prefix, or an extra field still
   refuses, as do over-long control/schema lines.
-- Speed/compact stream: **deferred, not taken in v6**
-  (correctness first; no cheap win was taken). Delta is not
+- Speed/compact stream: **deferred, not taken in v7**
+  (correctness first; no cheap win was taken).
+  No speed-gain claim is made from single runs: one timing,
+  or two, on one machine does not show Delta got faster,
+  and none is claimed here. Delta is not
   faster than a plain dump differ and does not claim to be:
   Duet's v4 measurement on the same 6,000,000-row
   pair/machine/hour was a compare-step regression from 25 s

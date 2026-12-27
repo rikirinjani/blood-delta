@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate for blood-delta v6.
+"""Gate for blood-delta v7.
 
 Default: synthetic snapshot-stream pair with known changes
 (composite key, NULL/empty/'NULL'/default/binary/bool/number
@@ -1139,6 +1139,41 @@ def oracle(config_text, old_path, new_path, strict=False,
         left_new.sort(key=idx_sort_key)
         paired_new = [False] * len(left_new)
         table_renamed, table_removed = [], []
+        # v7 follows_foreign_key: renamed FK (single or
+        # composite) on this table whose constraint old/new
+        # names equal the index old/new names and whose
+        # child columns equal the index plain key columns
+        def follows_fk(old_name, new_name, desc):
+            if not old_name or not new_name:
+                return None
+            parts = desc.split(":", 2)
+            if len(parts) != 3:
+                return None
+            cols = []
+            for part in parts[2].split(":")[0].split(","):
+                if part.endswith(" desc"):
+                    part = part[:-5]
+                if "(" in part or " " in part or not part:
+                    return None
+                try:
+                    cols.append(bytes.fromhex(part).decode(
+                        "utf-8", "surrogateescape"))
+                except ValueError:
+                    return None
+            for entries in (fk_entries, comp_entries):
+                for e in entries:
+                    if not fk_renamed(e):
+                        continue
+                    (cdb, ct, ccols), _pp = e["endpoint"]
+                    child = [ccols] if isinstance(
+                        ccols, str) else list(ccols)
+                    if (cdb, ct) == (db, table) \
+                            and e["names"][0] == old_name \
+                            and e["names"][1] == new_name \
+                            and child == cols:
+                        return name_out(new_name)
+            return None
+
         for desc in left_old:
             parsed = idx_parse(desc)
             hit = None
@@ -1165,7 +1200,9 @@ def oracle(config_text, old_path, new_path, strict=False,
                     "new_name": name_out(nparsed[1])
                         if nparsed[1] else None,
                     "old_index": desc,
-                    "new_index": left_new[hit]})
+                    "new_index": left_new[hit],
+                    "follows_foreign_key": follows_fk(
+                        parsed[1], nparsed[1], desc)})
         table_renamed.sort(key=lambda e: e["_sort"])
         for e in table_renamed:
             del e["_sort"]
@@ -1233,6 +1270,26 @@ def oracle(config_text, old_path, new_path, strict=False,
                          for k in sorted(item_map)]
     totals["skipped_tables"] = len(skipped)
     totals["skipped_items"] = len(skipped_items_out)
+    # v7 rows_identical tri-state: false if compared rows
+    # provably differ or a skipped table's receipt counts
+    # differ; null if a table was skipped (equal counts)
+    # and nothing provably differs; else true. No exit
+    # code effect (oracle exit is derived by callers from
+    # identical/complete as before).
+    skipped_counts_differ = any(
+        (snaps[0]["receipt_rows"].get(t, 0)
+         if t in schemas[0] else 0)
+        != (snaps[1]["receipt_rows"].get(t, 0)
+            if t in schemas[1] else 0)
+        for t in skipped)
+    if totals["added"] + totals["deleted"] \
+            + totals["changed"] > 0 \
+            or skipped_counts_differ:
+        rows_identical = False
+    elif skipped:
+        rows_identical = None
+    else:
+        rows_identical = True
     identical_modeled = (
         not skipped and not skipped_items_out
         and totals["added"] + totals["deleted"]
@@ -1250,6 +1307,7 @@ def oracle(config_text, old_path, new_path, strict=False,
         and not fk_skipped_any and not skipped_items_out
     return {"identical": identical_modeled and complete,
             "identical_modeled": identical_modeled,
+            "rows_identical": rows_identical,
             "complete": complete,
             "full_schema_unknown": full_unknown,
             "stream_version": max(snaps[0]["version"],
@@ -1494,6 +1552,7 @@ def gate():
         v4_cases(tmp)
         v5_cases(tmp)
         v6_cases(tmp)
+        v7_cases(tmp)
         mask_integration(tmp)
         mask_v4_cases(tmp)
         mask_v5_cases(tmp)
@@ -3773,6 +3832,350 @@ def v6_cases(tmp):
     else:
         print("skip v6 mask renumber check "
               "(../blood-mask/mask missing)")
+
+
+def v7_cases(tmp):
+    # Duet seq913 (via parent summary; seq924 confirms the
+    # rename/KEY-order behaviour and leaves rows_identical
+    # optional): (1a) index rename following an FK rename,
+    # (1b) KEY-line order only = identical, (2)
+    # rows_identical tri-state, (3) README "renamed" =
+    # same definition, other name, (4) no speed-gain claim
+    # from single runs.
+    def csv_rows(text):
+        return list(csv.DictReader(io.StringIO(text)))
+
+    def csv_count(rows, section, metric=None, value=None):
+        return sum(1 for r in rows
+                   if r["section"] == section
+                   and (metric is None
+                        or r["metric"] == metric)
+                   and (value is None
+                        or r["value"] == str(value)))
+
+    def meta(name):
+        return f"{name.encode().hex()}|no_action|no_action|simple"
+
+    parent = ([(b"id", "int notnull")], [b"id"], [])
+    child_cols = [(b"id", "int notnull"), (b"pid", "int"),
+                  (b"v", "int")]
+    snap = {b"p": [{b"id": N("1")}],
+            b"c2": [{b"id": N("1"), b"pid": N("9"),
+                     b"v": N("5")}]}
+
+    def child_spec(fk_name, idx_name, idx_col):
+        groups = [{"meta": meta(fk_name),
+                   "pairs": [(b"pid", b"p", b"id")]}]
+        idx = [f"index:{idx_name.encode().hex()}:"
+               f"{idx_col.hex()}"]
+        return (child_cols, [b"id"], groups, idx)
+
+    # ---- 1a) backing index follows the FK rename ----
+    old = emit(snap, {b"p": parent, b"c2": child_spec(
+        "c2_ibfk_1", "c2_ibfk_1", b"pid")})
+    new = emit(snap, {b"p": parent, b"c2": child_spec(
+        "c2_ibfk_3", "c2_ibfk_3", b"pid")})
+    p, oldp, newp = run_pair(tmp, old, new)
+    got = json.loads(p.stdout)
+    sch = got["schema"]
+    check(p.returncode == 1 and got["identical"] is False
+          and got["rows_identical"] is True
+          and len(sch["foreign_keys_renamed"]) == 1
+          and len(sch["indexes_renamed"]) == 1
+          and sch["foreign_keys_added"] == []
+          and sch["foreign_keys_removed"] == []
+          and sch["indexes_added"] == []
+          and sch["indexes_removed"] == []
+          and sch["indexes_renamed"][0]
+              ["follows_foreign_key"] == "c2_ibfk_3"
+          and got["totals"]["orphans_old"] == 1
+          and got["totals"]["orphans_new"] == 1
+          and got == oracle("", oldp, newp),
+          f"v7 follows fk: {sch} rows={got.get('rows_identical')}")
+    p, _o, _n = run_pair(tmp, old, new, args=["--csv"])
+    rows = csv_rows(p.stdout)
+    check(p.returncode == 1
+          and csv_count(rows, "schema_fk_renamed",
+                        "c2_ibfk_1->c2_ibfk_3", 1) == 1
+          and csv_count(rows, "schema_index_renamed",
+                        "c2_ibfk_1->c2_ibfk_3", 1) == 1
+          and csv_count(
+              rows,
+              "schema_index_renamed_follows_foreign_key",
+              "c2_ibfk_3", 1) == 1
+          and csv_count(rows, "total", "rows_identical", 1) == 1
+          and csv_count(rows, "total",
+                        "rows_identical_unknown", 0) == 1,
+          "v7 follows fk csv")
+    print("ok v7 index rename follows FK rename "
+          "(exactly 1+1, follows_foreign_key=c2_ibfk_3, "
+          "rows_identical=true, exit 1, JSON+CSV)")
+    # negatives: names match but columns do not, and
+    # columns match but index names do not
+    for label, spec_o, spec_n in [
+            ("columns differ",
+             child_spec("c2_ibfk_1", "c2_ibfk_1", b"v"),
+             child_spec("c2_ibfk_3", "c2_ibfk_3", b"v")),
+            ("index names differ",
+             child_spec("c2_ibfk_1", "idx_1", b"pid"),
+             child_spec("c2_ibfk_3", "idx_3", b"pid"))]:
+        p, oldp, newp = run_pair(
+            tmp, emit(snap, {b"p": parent, b"c2": spec_o}),
+            emit(snap, {b"p": parent, b"c2": spec_n}))
+        got = json.loads(p.stdout)
+        sch = got["schema"]
+        check(len(sch["foreign_keys_renamed"]) == 1
+              and len(sch["indexes_renamed"]) == 1
+              and sch["indexes_renamed"][0]
+                  ["follows_foreign_key"] is None
+              and got == oracle("", oldp, newp),
+              f"v7 follows negative {label}: {sch}")
+    print("ok v7 follows negatives (column or name "
+          "mismatch -> follows_foreign_key=null)")
+    # composite FK backing index follows too
+    comp_parent = ([(b"a", "int notnull"),
+                    (b"b", "int notnull")], [b"a", b"b"], [])
+    comp_cols = [(b"id", "int notnull"), (b"x", "int"),
+                 (b"y", "int")]
+    comp_snap = {b"p": [{b"a": N("1"), b"b": N("2")}],
+                 b"c2": [{b"id": N("1"), b"x": N("1"),
+                          b"y": N("2")}]}
+
+    def comp_spec(name):
+        groups = [{"meta": meta(name),
+                   "pairs": [(b"x", b"p", b"a"),
+                             (b"y", b"p", b"b")]}]
+        idx = [f"index:{name.encode().hex()}:"
+               f"{b'x'.hex()},{b'y'.hex()}"]
+        return (comp_cols, [b"id"], groups, idx)
+
+    p, oldp, newp = run_pair(
+        tmp,
+        emit(comp_snap, {b"p": comp_parent,
+                         b"c2": comp_spec("fk_old")}),
+        emit(comp_snap, {b"p": comp_parent,
+                         b"c2": comp_spec("fk_new")}))
+    got = json.loads(p.stdout)
+    sch = got["schema"]
+    check(p.returncode == 1
+          and len(sch["composite_foreign_keys_renamed"]) == 1
+          and len(sch["indexes_renamed"]) == 1
+          and sch["indexes_renamed"][0]
+              ["follows_foreign_key"] == "fk_new"
+          and got["rows_identical"] is True
+          and got == oracle("", oldp, newp),
+          f"v7 composite follows: {sch}")
+    print("ok v7 composite FK backing index follows")
+
+    # ---- 1b) KEY-line order only = identical, exit 0 ----
+    t_cols = [(b"id", "int notnull"), (b"pid", "int"),
+              (b"v", "int")]
+    t_rows = {b"t": [{b"id": N("1"), b"pid": N("2"),
+                      b"v": N("3")}]}
+
+    def t_spec(descs):
+        return (t_cols, [b"id"], [], descs)
+
+    idx_a = f"index:{b'idx_a'.hex()}:{b'pid'.hex()}"
+    idx_b = f"index:{b'idx_b'.hex()}:{b'v'.hex()}"
+    p, oldp, newp = run_pair(
+        tmp, emit(t_rows, {b"t": t_spec([idx_a, idx_b])}),
+        emit(t_rows, {b"t": t_spec([idx_b, idx_a])}))
+    got = json.loads(p.stdout)
+    check(p.returncode == 0 and got["identical"] is True
+          and got["rows_identical"] is True
+          and got["schema"]["indexes_added"] == []
+          and got["schema"]["indexes_removed"] == []
+          and got["schema"]["indexes_renamed"] == []
+          and got == oracle("", oldp, newp),
+          f"v7 key order synthetic: {got['schema']}")
+    print("ok v7 KEY order only (synthetic) identical exit 0")
+
+    # ---- 2) rows_identical tri-state matrix ----
+    g_spec = ([(b"id", "int notnull"), (b"v", "varchar(20)")],
+              [b"id"], [])
+    g_old = emit({b"g": [{b"id": N("1"), b"v": S("x")}]},
+                 {b"g": g_spec})
+    g_changed = emit({b"g": [{b"id": N("1"), b"v": S("y")}]},
+                     {b"g": g_spec})
+    p, oldp, newp = run_pair(tmp, g_old, g_old)
+    got = json.loads(p.stdout)
+    check(p.returncode == 0 and got["rows_identical"] is True
+          and got == oracle("", oldp, newp),
+          "v7 rows_identical true identical")
+    p, oldp, newp = run_pair(tmp, g_old, g_changed)
+    got = json.loads(p.stdout)
+    check(p.returncode == 1 and got["rows_identical"] is False
+          and got["totals"]["changed"] == 1
+          and got == oracle("", oldp, newp),
+          "v7 rows_identical false changed row")
+    # skipped table, equal receipt counts -> null (unknown),
+    # even though contents in fact differ
+    log_spec = ([(b"m", "varchar(20)")], [], [])
+    schema = {b"g": g_spec, b"log": log_spec}
+    skip_old = emit({b"g": [{b"id": N("1"), b"v": S("x")}],
+                     b"log": [{b"m": S("a")}, {b"m": S("b")}]},
+                    schema)
+    skip_eq = emit({b"g": [{b"id": N("1"), b"v": S("x")}],
+                    b"log": [{b"m": S("a")}, {b"m": S("c")}]},
+                   schema)
+    p, oldp, newp = run_pair(tmp, skip_old, skip_eq)
+    got = json.loads(p.stdout)
+    check(p.returncode == 1 and got["rows_identical"] is None
+          and got["identical"] is False
+          and got["identical_modeled"] is False
+          and got["skipped_tables"][0]["row_counts_differ"]
+              is False
+          and got == oracle("", oldp, newp),
+          f"v7 rows_identical null skipped equal: {got}")
+    p, _o, _n = run_pair(tmp, skip_old, skip_eq, args=["--csv"])
+    rows = csv_rows(p.stdout)
+    check(csv_count(rows, "total", "rows_identical", 0) == 1
+          and csv_count(rows, "total",
+                        "rows_identical_unknown", 1) == 1,
+          "v7 rows_identical null csv")
+    # skipped table, receipt counts differ -> false
+    skip_diff = emit(
+        {b"g": [{b"id": N("1"), b"v": S("x")}],
+         b"log": [{b"m": S("a")}] * 5}, schema)
+    p, oldp, newp = run_pair(tmp, skip_old, skip_diff)
+    got = json.loads(p.stdout)
+    check(p.returncode == 1 and got["rows_identical"] is False
+          and got["skipped_tables"][0]["row_counts_differ"]
+              is True
+          and got == oracle("", oldp, newp),
+          "v7 rows_identical false skipped counts differ")
+    # skipped equal counts but a good table provably
+    # changed -> false, not null
+    skip_changed = emit(
+        {b"g": [{b"id": N("1"), b"v": S("y")}],
+         b"log": [{b"m": S("a")}, {b"m": S("b")}]}, schema)
+    p, oldp, newp = run_pair(tmp, skip_old, skip_changed)
+    got = json.loads(p.stdout)
+    check(p.returncode == 1 and got["rows_identical"] is False
+          and got == oracle("", oldp, newp),
+          "v7 rows_identical false provable elsewhere")
+    # unmodeled presence, equal compared rows -> true,
+    # still incomplete / exit 1 (no exit-code change)
+    um_spec = (g_spec[0], g_spec[1], g_spec[2], [],
+               "engine=innodb,check_constraints")
+    um = emit({b"g": [{b"id": N("1"), b"v": S("x")}]},
+              {b"g": um_spec})
+    p, oldp, newp = run_pair(tmp, um, um)
+    got = json.loads(p.stdout)
+    check(p.returncode == 1 and got["rows_identical"] is True
+          and got["complete"] is False
+          and got["identical"] is False
+          and got == oracle("", oldp, newp),
+          "v7 rows_identical true unmodeled equal rows")
+    # skipped view item, equal table rows -> true (the
+    # view definition is unknown, table rows are proven)
+    skip_line = [f"!skip\t{DB.hex()}\t{b'v'.hex()}\tview"]
+    with_view = emit({b"g": [{b"id": N("1"), b"v": S("x")}]},
+                     {b"g": g_spec}, extra_lines=skip_line)
+    p, oldp, newp = run_pair(tmp, with_view, with_view)
+    got = json.loads(p.stdout)
+    check(p.returncode == 1 and got["rows_identical"] is True
+          and got["identical_modeled"] is False
+          and got == oracle("", oldp, newp),
+          "v7 rows_identical true skipped view equal rows")
+    print("ok v7 rows_identical true/false/null matrix "
+          "(identical, changed, skipped equal=null, skipped "
+          "differ=false, provable elsewhere=false, "
+          "unmodeled/view=true; exit codes unchanged)")
+
+    # ---- Mask DDL: follows + KEY order through producer ----
+    mask = os.path.join(HERE, "..", "blood-mask", "mask")
+    if os.path.exists(mask):
+        def mask_snap(sql, label):
+            sqlp = os.path.join(tmp, label + ".sql")
+            with open(sqlp, "w") as f:
+                f.write(sql)
+            proc = subprocess.run(
+                [mask, "--snapshot", sqlp], cwd=tmp,
+                capture_output=True)
+            check(proc.returncode == 0,
+                  f"v7 mask {label}: {proc.stderr!r}")
+            return proc.stdout.decode().splitlines()
+
+        def fk_sql(name):
+            return (
+                "USE `synthetic`;\n"
+                "CREATE TABLE `p` (`id` int PRIMARY KEY);\n"
+                "CREATE TABLE `c2` (`id` int PRIMARY KEY, "
+                "`pid` int, "
+                f"KEY `{name}` (`pid`), "
+                f"CONSTRAINT `{name}` FOREIGN KEY (`pid`) "
+                "REFERENCES `p` (`id`));\n"
+                "INSERT INTO `p` VALUES (1);\n"
+                "INSERT INTO `c2` VALUES (1,9);\n")
+
+        lines_o = mask_snap(fk_sql("c2_ibfk_1"), "v7-mask-old")
+        lines_n = mask_snap(fk_sql("c2_ibfk_3"), "v7-mask-new")
+        p, _o, _n = run_pair(tmp, lines_o, lines_n)
+        got = json.loads(p.stdout)
+        sch = got["schema"]
+        check(p.returncode == 1
+              and len(sch["foreign_keys_renamed"]) == 1
+              and len(sch["indexes_renamed"]) == 1
+              and sch["indexes_renamed"][0]
+                  ["follows_foreign_key"] == "c2_ibfk_3"
+              and got["rows_identical"] is True
+              and sch["foreign_keys_added"] == []
+              and sch["foreign_keys_removed"] == []
+              and sch["indexes_added"] == []
+              and sch["indexes_removed"] == [],
+              f"v7 mask follows: {sch}")
+        print("ok v7 mask DDL backing index follows FK "
+              "rename (exactly 1+1)")
+
+        def key_sql(order):
+            keys = {"a": "KEY `idx_a` (`pid`)",
+                    "b": "KEY `idx_b` (`v`)"}
+            joined = ", ".join(keys[k] for k in order)
+            return (
+                "USE `synthetic`;\n"
+                "CREATE TABLE `t` (`id` int PRIMARY KEY, "
+                f"`pid` int, `v` int, {joined});\n"
+                "INSERT INTO `t` VALUES (1,2,3);\n")
+
+        lines_o = mask_snap(key_sql("ab"), "v7-key-old")
+        lines_n = mask_snap(key_sql("ba"), "v7-key-new")
+        p, _o, _n = run_pair(tmp, lines_o, lines_n)
+        got = json.loads(p.stdout)
+        check(p.returncode == 0 and got["identical"] is True
+              and got["rows_identical"] is True,
+              f"v7 mask key order: {got['schema']}")
+        print("ok v7 mask DDL KEY-line order only "
+              "identical exit 0")
+    else:
+        print("skip v7 mask checks (../blood-mask/mask "
+              "missing)")
+
+    # ---- 3+4) README wording ----
+    with open(os.path.join(HERE, "README.md")) as f:
+        readme = f.read()
+    low = readme.lower()
+    check("renamed" in low
+          and "same definition" in low
+          and "other name" in low
+          and "follows_foreign_key" in readme
+          and "rows_identical" in readme
+          and "no speed-gain claim" in low
+          and "single run" in low
+          and "not faster" in low
+          and "delta is faster" not in low
+          and "speed gain" not in low.replace(
+              "no speed-gain claim", ""),
+          "v7 README renamed/rows_identical/speed wording")
+    p = run_delta(["--help"], tmp)
+    check(p.returncode == 0
+          and "follows_foreign_key" in p.stdout
+          and "rows_identical" in p.stdout
+          and "same definition under another name" in p.stdout,
+          "v7 help wording")
+    print("ok v7 README/help: renamed = same definition, "
+          "other name; no speed-gain claim from single runs")
 
 
 def mask_integration(tmp):
