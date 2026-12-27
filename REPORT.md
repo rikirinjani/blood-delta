@@ -349,3 +349,100 @@ stream/receipt version); parser identifier stays
 - No real MariaDB/MySQL server load this round; synthetic
   DDL through Mask's parser only. Caps: 1024 indexes/table,
   8192-byte type descriptors, 64 KiB index descriptors added.
+
+## v4 (Dots seq 863, Duet seq 868)
+
+Judgement, fix by fix. Dots 863 (unmodeled presence): taken
+in full. Stream v4 schema line gains an `extras` field:
+`engine=<name>` (modelled) plus per-table presence tokens
+(check_constraints, generated_columns, column_comments,
+on_update, table_options, table_comment, partitioning).
+Any presence, a skipped table/FK, or a legacy v3 stream
+(presence unknown; v3 accepted, mixed pairs too) makes
+`complete=false`, `identical=false`, exit 1, with
+`identical_modeled` stating the modelled verdict and
+`full_schema_unknown=true` for unmodeled/unknown schema.
+CHECK present on both sides with different contents and
+equal rows is modelled-identical only, never unqualified.
+`--strict` refuses exit 2 naming table/feature/reason.
+Presence added/removed is a modelled diff. Engine and FK
+constraint name/actions are modelled instead of flagged
+(FK groups carry `hex(name|on_delete|on_update|match)#`;
+absent/RESTRICT/NO ACTION normalised alike; absent engine
+reads innodb in Mask, unknown in a hand-made stream), so
+ordinary ENGINE/FK syntax does not make every table
+incomplete.
+
+Duet 868: (1) Disk: Mask `--snapshot` has no default budget
+(budget=0; advisory estimate 24x input + 16 MiB; explicit
+`--disk-budget` is a live cap, no preflight refusal below
+estimate) -- the 200k short-row long-name snapshot that
+refused at 26.9 MB under 6x+16MiB now passes (gate peak
+44,467,372, estimate 57,315,376; explicit cap above peak
+passes, tiny cap refuses with no stdout). Delta estimate is
+now 4x combined input + 16 MiB, explicit budget likewise a
+live cap only. (2) `--db NAME` + db map in both: Mask
+`--db` aliases `--database`, `--db-map OLD=NEW` renames
+--values/--snapshot output (refuses in other modes); Delta
+`--db-map OLD=NEW` / config `db OLD=NEW` renames the old
+snapshot (schema/FK/drop/receipt/values, config names
+post-map), `--db NAME` canonicalises a single-db pair.
+(3) UNIQUE NOT NULL key fallback (config > PK > unique
+fallback > empty/one-sided by receipt > skip); nullable or
+prefix unique does not qualify. (4) Odd tables skip
+(no_key, duplicate_key, null_or_default_key,
+missing_key_column, partial_row, duplicate_column,
+row_too_large, bad_value, value_too_large): good tables
+counted, complete=false, never exit 0, strict refuses;
+DEFAULT/missing FK value skips only that FK. (5) False
+schema normalised: non-text collation not carried/folded,
+default quote/paren spellings folded by column type,
+CURRENT_TIMESTAMP family unified (fsp kept), text/blob/json
+DEFAULT NULL = absent (numeric still differs), column
+order compared (common-column relative order), BIT
+hex/string/bool/number spellings equal.
+
+Mask producer changes were essential (extras/FK meta/
+default normalisation cannot be recovered Delta-side from
+fingerprints) and kept to snapshot/CLI/disk sections of
+blood-mask/main.blood, gate11 snapshot checks, README
+snapshot section, and a REPORT note. Mask v12 was being
+edited in parallel in the same tree: its agent added `move`
+to the new db-map parameters / fixed test-call arity in this
+plumbing and recorded gate11's then-v3 expectation as a
+concurrent-work failure; gate11 now checks v4 (40/40).
+Coordinate before merging either tree.
+
+Verification (2026-12-27, Blood 0.0.22):
+- delta: blood check ok; blood test 2/2; build ok.
+- delta gate.py: GATE PASS, 121 ok lines (main scenario ==
+  independent oracle with known totals, shuffled/chunked,
+  CSV, identical/empty, refusals, truncation/parser pin,
+  v3 constraint diffs, extra, number pairs, backtick names,
+  new v4 synthetic cases, Mask integration, new Mask-v4
+  cases incl. short-row disk). Oracle recomputes the full
+  v4 report (completeness, key source, skips by no_key,
+  extras/engine/FK meta, column order, BIT, db renaming).
+- delta gate.py --stress: PASS, 1,120,823,780-byte pair,
+  wall 23.63 s, peak RSS 25.2 MiB (<50), peak spill
+  716,976,283 (0.64x combined; estimate 4,500,072,336),
+  totals exact, files cleaned.
+- mask: blood check ok; blood test 25/25; gate11 40/40.
+  Other Mask gates not rerun here (v12 round reports them).
+
+Honest limits / not tested (v4):
+- Unmodeled contents are not compared: presence both sides
+  caps the verdict at identical_modeled. Skipped-table rows
+  are unmatched; skipped-FK orphans unknown (zeroed).
+- Mask producer still refuses CREATE TABLE LIKE / AS SELECT
+  and dropping a table with rows in snapshot mode; no
+  stream rather than a partial one. Absent ENGINE = innodb
+  is an assumption; FK constraint name compared as spelled;
+  enum/set numeric defaults keep index semantics (not folded
+  to string).
+- A value over the 256 KiB cap skips its table only if the
+  line fits the 600000-byte line cap; beyond that the run
+  refuses structurally. Disk estimates remain heuristics;
+  explicit caps are enforced live, closed.
+- No real MariaDB/MySQL server load; synthetic DDL through
+  Mask's parser only, as before. bench6m not rerun in v4.
