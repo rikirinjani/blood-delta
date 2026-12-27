@@ -1,0 +1,3810 @@
+namespace delta
+
+// blood-delta v3 (Blood 0.0.22): bounded-memory semantic comparison
+// of two database snapshots.
+//
+// Design decision: the inputs are two blood-mask `--snapshot`
+// streams (v3), not raw dumps. That reuses Mask's verified dump
+// parser; Delta only does the semantic compare. The parser is
+// pinned: only blood-mask/9 streams are accepted (header and
+// receipt must both say so), so a stream from another parser or
+// version refuses instead of diffing under unknown semantics.
+// A stream is:
+//   !blood-delta-stream 3 blood-mask 9
+//   !schema db_hex table_hex cols pk fks indexes (per CREATE)
+//   !drop db_hex table_hex                 (empty table dropped)
+//   db_hex table_hex column_hex row kind value_hex   (values)
+//   !receipt 2 parser=.. input_sha256=.. stream_sha256=..
+//            records=N tables=T rows=db.table:N,...
+// kind in string/bytes/number/bool/null/default. The receipt
+// digests every preceding byte; a truncated, spliced or
+// count-mismatched stream refuses (incomplete is not a diff).
+// Receipt verification scope is stream self-consistency only:
+// stream_sha256/records/tables/per-table rows are checked
+// against the body, input_sha256 is format-checked only (Delta
+// has no dump to verify it against), and the receipt is not a
+// signature -- anyone can reseal a fabricated stream. The
+// output states this scope explicitly.
+// Schema lines make an emptied table distinct from a dropped
+// one and carry column types incl. enum/set members,
+// AUTO_INCREMENT and DEFAULT fingerprints, the primary key,
+// foreign keys, and UNIQUE/INDEX/FULLTEXT/SPATIAL index
+// descriptors, so equal rows under different constraints are
+// a schema diff, not identical. Schema comparison is still
+// modeled-only (CHECK/generated/comments/ON UPDATE/FK
+// names+actions/table options/partitioning are not modelled);
+// the output states schema_scope and both lists, so
+// "identical" means identical rows + identical modelled
+// schema. A config file is only an override:
+//   key db.table col1,col2
+//   fk  db.child.col db.parent.col
+// Keys are compared by canonical typed bytes (a text key under
+// a _ci collation: 'Bob' -> 'bob' is one deleted + one added);
+// the output states keys_compared_by=bytes. Hex/bit literals
+// (kind=bytes) are typed by column: exact bytes in a blob /
+// binary / text column (0x64 != 0x0064), integer in a numeric
+// column (both 100). Spill disk is budgeted: a preflight
+// estimate from input sizes, live spill accounting at
+// checkpoints, refusal past --disk-budget.
+//
+// Canonical typed values: numbers are canonicalised as exact
+// decimals (1.0 == 1.00 == 1e0, -0 == 0, 0x10 == 16, big integers
+// exact, never via float); string bytes are exact (binary-safe);
+// null != empty string != 'NULL' string != default; bool is
+// distinct from number 1/0 and from string '1'/'0'.
+//
+// Bounded memory: value records are chunk-sorted to spill runs in
+// a private 0700 work directory (0600 files; spill holds original
+// values, so it is as sensitive as the snapshots and is removed
+// on success and on refusal), k-way merged (heap, fan-in capped,
+// intermediate merge passes past the cap) to assemble rows, rows
+// are external-sorted again by (table, canonical key), and the
+// two sorted row streams are merge-compared. FK child/parent
+// values are spilled and external-sorted the same way. Nothing
+// scales with snapshot size except spill disk; schema (tables /
+// columns / FKs) is capped and held in memory.
+//
+// Refuse (exit 2, nothing on stdout) on anything ambiguous:
+// undeclared table, missing/duplicate column in a row, a row whose
+// column set differs from its snapshot's table column set,
+// missing key column, null/default key, duplicate key, missing
+// FK column on a present table, default FK value, malformed
+// config / TSV / number, oversized value/row/schema. Output never
+// contains original values (counts and schema names only).
+// Exit 0 identical, 1 differences, 2 refusal/usage. FK orphans
+// are reported for both snapshots but do not by themselves make
+// two identical snapshots "different".
+
+const MAX_TABLES: u64 = 1024
+const MAX_COLS: u64 = 65536
+const MAX_COLS_PER_TABLE: u64 = 4096
+const MAX_FKS: u64 = 128
+const MAX_INDEXES_PER_TABLE: u64 = 1024
+const MAX_KEY_COLS: u64 = 32
+const MAX_NAME: u64 = 1024
+const MAX_VALUE: u64 = 262144        // canonical value payload cap
+const MAX_RECORD: u64 = 393216       // spill record payload cap
+const MAX_LINE: u64 = 600000         // one --values line
+const MAX_CONFIG: u64 = 1048576
+const MAX_NUMBER_TEXT: u64 = 8192
+const CHUNK_BYTES: u64 = 5242880     // 5 MiB sort chunk byte cap
+const FANIN: u64 = 24                // merge fan-in cap
+const READ_CHUNK: u64 = 32768
+const INPUT_CHUNK: u64 = 262144
+
+const K_STRING: u64 = 1
+const K_NUMBER: u64 = 2
+const K_BOOL: u64 = 3
+const K_NULL: u64 = 4
+const K_DEFAULT: u64 = 5
+const K_BYTES: u64 = 6   // hex/bit literal, typed by column
+
+// ---------- small helpers ----------
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+fn lower_byte(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+
+fn hex_val(b: u8) -> i64 {
+    if is_digit(b) { return (b - 48).to_i64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i64() }
+    -1
+}
+
+fn cmp_bytes(a: [u8], b: [u8]) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    0
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool { cmp_bytes(a, b) == 0 }
+
+fn eq_ascii(a: [u8], lit: str) -> bool {
+    if a.len() != lit.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+// field is hex text (either case); hex is lower-case hex bytes
+fn hex_eq_ci(field: [u8], hex: [u8]) -> bool {
+    if field.len() != hex.len() { return false }
+    for i in 0..field.len() {
+        if lower_byte(field[i]) != hex[i] { return false }
+    }
+    true
+}
+
+fn hex_of(d: [u8]) -> Vec<u8> {
+    let digits = "0123456789abcdef"
+    let out: Vec<u8> = []
+    for i in 0..d.len() {
+        out.push(digits.byte((d[i] / 16).to_u64()))
+        out.push(digits.byte((d[i] % 16).to_u64()))
+    }
+    out
+}
+
+// Decode hex text appending to out. False on odd length / non-hex
+// (out may hold a partial decode; callers abort on false).
+fn decode_hex_into(field: [u8], mut out: std.bytes.Bytes) -> bool {
+    if field.len() % 2 != 0 { return false }
+    let i: u64 = 0
+    while i < field.len() {
+        let hi = hex_val(field[i])
+        let lo = hex_val(field[i + 1])
+        if hi < 0 || lo < 0 { return false }
+        out.push_byte((hi * 16 + lo).to_u8())
+        i += 2
+    }
+    true
+}
+
+fn valid_utf8(d: [u8]) -> bool {
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        if b < 128 {
+            i += 1
+        } else if b >= 194 && b <= 223 {
+            if i + 1 >= d.len() || d[i + 1] < 128 || d[i + 1] > 191 {
+                return false
+            }
+            i += 2
+        } else if b >= 224 && b <= 239 {
+            if i + 2 >= d.len() { return false }
+            let b1 = d[i + 1]
+            let b2 = d[i + 2]
+            if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 {
+                return false
+            }
+            if b == 224 && b1 < 160 { return false }   // overlong
+            if b == 237 && b1 > 159 { return false }   // surrogate
+            i += 3
+        } else if b >= 240 && b <= 244 {
+            if i + 3 >= d.len() { return false }
+            let b1 = d[i + 1]
+            if b1 < 128 || b1 > 191 { return false }
+            if d[i + 2] < 128 || d[i + 2] > 191 { return false }
+            if d[i + 3] < 128 || d[i + 3] > 191 { return false }
+            if b == 240 && b1 < 144 { return false }   // overlong
+            if b == 244 && b1 > 143 { return false }   // > U+10FFFF
+            i += 4
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// Schema name for messages/output: the name itself if valid
+// UTF-8, else "hex:<hex>" (never a lossy replacement).
+fn name_str(d: [u8]) -> str {
+    if valid_utf8(d) {
+        let v: Vec<u8> = []
+        for i in 0..d.len() { v.push(d[i]) }
+        return (try std.text.from_utf8(v)).ok() ?? ""
+    }
+    let s = "hex:"
+    let h = hex_of(d)
+    let hv: Vec<u8> = []
+    for i in 0..h.len() { hv.push(h[i]) }
+    s.push((try std.text.from_utf8(hv)).ok() ?? "")
+    s
+}
+
+fn push_u16be(mut b: std.bytes.Bytes, x: u64) {
+    b.push_byte(((x / 256) % 256).to_u8())
+    b.push_byte((x % 256).to_u8())
+}
+fn push_u32be(mut b: std.bytes.Bytes, x: u64) {
+    b.push_byte(((x / 16777216) % 256).to_u8())
+    b.push_byte(((x / 65536) % 256).to_u8())
+    b.push_byte(((x / 256) % 256).to_u8())
+    b.push_byte((x % 256).to_u8())
+}
+fn push_u64be(mut b: std.bytes.Bytes, x: u64) {
+    let shift: u64 = 56
+    while true {
+        b.push_byte(((x >> shift) % 256).to_u8())
+        if shift == 0 { break }
+        shift -= 8
+    }
+}
+fn read_u16be(d: [u8], i: u64) -> u64 {
+    d[i].to_u64() * 256 + d[i + 1].to_u64()
+}
+fn read_u32be(d: [u8], i: u64) -> u64 {
+    d[i].to_u64() * 16777216 + d[i + 1].to_u64() * 65536
+        + d[i + 2].to_u64() * 256 + d[i + 3].to_u64()
+}
+fn read_u64be(d: [u8], i: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..8 { v = v * 256 + d[i + k].to_u64() }
+    v
+}
+fn set_u32be(mut b: std.bytes.Bytes, i: u64, x: u64) {
+    let m = b.slice_mut(i, i + 4)
+    m[0] = ((x / 16777216) % 256).to_u8()
+    m[1] = ((x / 65536) % 256).to_u8()
+    m[2] = ((x / 256) % 256).to_u8()
+    m[3] = (x % 256).to_u8()
+}
+
+// ---------- canonical numbers ----------
+// Exact decimal canonical form: "0", or [-]DIGITS e EXP where
+// DIGITS has no leading/trailing zero and value = DIGITS*10^EXP.
+// 1.0, 1.00, 1e0, 10e-1, 0x1, +1 all -> "1e0"; -0.00 -> "0";
+// 100, 1e2, 0x64 -> "1e2". No float anywhere.
+
+fn canon_number(input: [u8], mut out: std.bytes.Bytes) -> bool {
+    let n = input.len()
+    if n == 0 || n > MAX_NUMBER_TEXT { return false }
+    let i: u64 = 0
+    let neg = false
+    if input[i] == 45 { neg = true; i += 1 }
+    else if input[i] == 43 { i += 1 }
+    if i >= n { return false }
+    let digits: Vec<u8> = []   // ASCII digits, most significant first
+    let exp10: i64 = 0
+    if i + 1 < n && input[i] == 48
+        && (input[i + 1] == 120 || input[i + 1] == 88
+            || input[i + 1] == 98 || input[i + 1] == 66) {
+        // 0x.. / 0b.. integer, converted exactly to decimal
+        let base: u64 = if input[i + 1] == 120 || input[i + 1] == 88 {
+            16
+        } else { 2 }
+        i += 2
+        if i >= n { return false }
+        let dec: Vec<u8> = [0]   // little-endian decimal digit values
+        while i < n {
+            let v = hex_val(input[i])
+            if v < 0 || v.to_u64() >= base { return false }
+            let carry = v.to_u64()
+            for j in 0..dec.len() {
+                let t = dec[j].to_u64() * base + carry
+                dec[j] = (t % 10).to_u8()
+                carry = t / 10
+            }
+            while carry > 0 {
+                dec.push((carry % 10).to_u8())
+                carry = carry / 10
+            }
+            i += 1
+        }
+        let k = dec.len()
+        while k > 0 {
+            k -= 1
+            digits.push(dec[k] + 48)
+        }
+    } else {
+        let int_digits: u64 = 0
+        while i < n && is_digit(input[i]) {
+            digits.push(input[i])
+            i += 1
+            int_digits += 1
+        }
+        let frac_digits: u64 = 0
+        if i < n && input[i] == 46 {
+            i += 1
+            while i < n && is_digit(input[i]) {
+                digits.push(input[i])
+                i += 1
+                frac_digits += 1
+            }
+        }
+        if int_digits + frac_digits == 0 { return false }
+        exp10 = -frac_digits.to_i64()
+        if i < n && (input[i] == 101 || input[i] == 69) {
+            i += 1
+            let eneg = false
+            if i < n && input[i] == 45 { eneg = true; i += 1 }
+            else if i < n && input[i] == 43 { i += 1 }
+            if i >= n || !is_digit(input[i]) { return false }
+            let e: i64 = 0
+            while i < n && is_digit(input[i]) {
+                e = e * 10 + (input[i] - 48).to_i64()
+                if e > 1000000 { return false }
+                i += 1
+            }
+            exp10 += if eneg { -e } else { e }
+        }
+        if i != n { return false }
+    }
+    // strip leading zeros
+    let lo: u64 = 0
+    while lo < digits.len() && digits[lo] == 48 { lo += 1 }
+    if lo == digits.len() {
+        out.push_byte(48)   // zero, sign dropped: -0 == 0
+        return true
+    }
+    // strip trailing zeros, raising the exponent
+    let hi = digits.len()
+    while hi > lo && digits[hi - 1] == 48 {
+        hi -= 1
+        exp10 += 1
+    }
+    if neg { out.push_byte(45) }
+    for k in lo..hi { out.push_byte(digits[k]) }
+    out.push_byte(101)      // 'e'
+    out.push_i64(exp10)
+    true
+}
+
+fn canon_str(input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if !canon_number(std.bytes.of_str(input), mut out) { return "!" }
+    (try out.to_str()).ok() ?? "?"
+}
+
+// ---------- schema / context ----------
+
+struct Table {
+    db: Vec<u8>, name: Vec<u8>, db_hex: Vec<u8>, table_hex: Vec<u8>,
+    key_names: Vec<Vec<u8>>, col_ids: Vec<u64>,
+    // seen_* = value rows observed; schema_* = present in the
+    // snapshot's CREATE TABLE schema (empty != dropped)
+    seen_old: bool, seen_new: bool,
+    schema_old: bool, schema_new: bool,
+    pk_old: Vec<Vec<u8>>, pk_new: Vec<Vec<u8>>,
+    idx_old: Vec<str>, idx_new: Vec<str>,
+    eff_key: Vec<Vec<u8>>, config_key: bool, placeholder: bool,
+    receipt_rows_old: u64, receipt_rows_new: u64,
+    in_receipt_old: bool, in_receipt_new: bool,
+    added: u64, deleted: u64, changed: u64, unchanged: u64,
+    rows_old: u64, rows_new: u64
+}
+
+struct Col {
+    table: u64, name: Vec<u8>, hex: Vec<u8>,
+    seen_old: bool, seen_new: bool, changed: u64,
+    schema_old: bool, schema_new: bool,
+    type_old: str, type_new: str
+}
+
+struct Fk {
+    child_table: u64, child_col: Vec<u8>,
+    parent_table: u64, parent_col: Vec<u8>,
+    orphans_old: u64, orphans_new: u64,
+    nonnull_old: u64, nonnull_new: u64,
+    schema_old: bool, schema_new: bool, from_config: bool
+}
+
+// Composite FK: schema-diff descriptor only; orphan checking
+// is single-column (never decomposed into per-column checks).
+struct CompFk {
+    child_table: u64, child_cols: Vec<Vec<u8>>,
+    parent_table: u64, parent_cols: Vec<Vec<u8>>,
+    schema_old: bool, schema_new: bool
+}
+
+struct Ctx {
+    tables: Vec<Table>, cols: Vec<Col>, fks: Vec<Fk>,
+    comp_fks: Vec<CompFk>,
+    err: bool, err_msg: str,
+    work: str, counter: u64, chunk_rows: u64,
+    disk_budget: u64, disk_estimate: u64,
+    disk_live: u64, disk_peak: u64,
+    parser_old: str, parser_new: str
+}
+
+fn new_table(db: Vec<u8>, name: Vec<u8>) -> Table {
+    Table {
+        db: db.clone(), name: name.clone(),
+        db_hex: hex_of(db), table_hex: hex_of(name),
+        key_names: [], col_ids: [],
+        seen_old: false, seen_new: false,
+        schema_old: false, schema_new: false,
+        pk_old: [], pk_new: [], idx_old: [], idx_new: [],
+        eff_key: [],
+        config_key: false, placeholder: false,
+        receipt_rows_old: 0, receipt_rows_new: 0,
+        in_receipt_old: false, in_receipt_new: false,
+        added: 0, deleted: 0, changed: 0, unchanged: 0,
+        rows_old: 0, rows_new: 0
+    }
+}
+
+fn refuse(mut ctx: Ctx, msg: str) -> bool {
+    if !ctx.err {
+        ctx.err = true
+        ctx.err_msg = msg.clone()
+    }
+    false
+}
+
+fn table_label(ctx: Ctx, ti: u64) -> str {
+    let s = name_str(ctx.tables[ti].db)
+    s.push(".")
+    s.push(name_str(ctx.tables[ti].name))
+    s
+}
+
+fn refuse_table(mut ctx: Ctx, prefix: str, ti: u64, suffix: str) -> bool {
+    let msg = prefix.clone()
+    msg.push(table_label(ctx, ti))
+    msg.push(suffix.clone())
+    refuse(mut ctx, msg)
+}
+
+fn unique_path(mut ctx: Ctx) -> str {
+    ctx.counter += 1
+    let p = ctx.work.clone()
+    p.push("/f")
+    std.text.push_u64(mut p, ctx.counter)
+    p
+}
+
+// ---------- private spill files ----------
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _r = try { std.sys.Fs.remove(path)?; true }
+             catch { std.sys.IoError { .. } => false }
+}
+
+fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    if path == "" { return }
+    let _r = try { std.sys.Fs.remove_tree(path)?; true }
+             catch { std.sys.IoError { .. } => false }
+}
+
+// Spill disk budget: live bytes are accounted at flush /
+// merge / delete checkpoints (writer totals in, stat sizes
+// out); past the budget the run refuses closed.
+fn disk_checkpoint(mut ctx: Ctx) -> bool {
+    if ctx.disk_live > ctx.disk_peak {
+        ctx.disk_peak = ctx.disk_live
+    }
+    if ctx.disk_budget > 0 && ctx.disk_live > ctx.disk_budget {
+        let msg = "error: disk budget exceeded: live spill "
+        std.text.push_u64(mut msg, ctx.disk_live)
+        msg.push(" > budget ")
+        std.text.push_u64(mut msg, ctx.disk_budget)
+        msg.push(" bytes (closed; raise --disk-budget)")
+        return refuse(mut ctx, msg)
+    }
+    true
+}
+
+fn ctx_remove(mut ctx: Ctx, path: str) needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path.clone())? }
+             catch { std.sys.IoError { .. } => {
+                 std.sys.Stat {
+                     kind: std.sys.FileKind.Other, len: 0,
+                     modified: std.time.Timestamp { ns: 0 },
+                     inode: 0 }
+             } }
+    if st.len <= ctx.disk_live {
+        ctx.disk_live -= st.len
+    } else {
+        ctx.disk_live = 0
+    }
+    remove_quiet(path)
+}
+
+// Create an empty spill file exclusively, mode 0600 verified.
+fn create_exclusive(path: str) -> bool needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path.clone(),
+                                   std.sys.OpenHow.CreateNew)? }
+             catch { std.sys.IoError { .. } => return false }
+    let mok = try { std.sys.set_file_mode(fd, 384u32)?; true }
+              catch { std.sys.IoError { .. } => false }
+    let vok = false
+    if mok {
+        let st = try { std.sys.Fs.stat_fd(fd)? }
+                 catch { std.sys.IoError { .. } => {
+                     std.sys.Stat {
+                         kind: std.sys.FileKind.Other, len: 0,
+                         modified: std.time.Timestamp { ns: 0 },
+                         inode: 0 }
+                 } }
+        vok = st.kind == std.sys.FileKind.File && st.mode % 512 == 384
+    }
+    let cok = try { std.sys.Fs.close(move fd)?; true }
+              catch { std.sys.IoError { .. } => false }
+    if !(mok && vok && cok) {
+        remove_quiet(path)
+        return false
+    }
+    true
+}
+
+struct Writer {
+    path: str, buf: std.bytes.Bytes, failed: bool, total: u64
+}
+
+fn writer_flush(mut w: Writer) needs { std.sys.Fs } {
+    if w.failed || w.buf.len() == 0 {
+        w.buf.clear()
+        return
+    }
+    let fd = try { std.sys.Fs.open(w.path.clone(),
+                                   std.sys.OpenHow.Append)? }
+             catch { std.sys.IoError { .. } => {
+                 w.failed = true
+                 w.buf.clear()
+                 return
+             } }
+    let ok = try { std.sys.Fs.write_all(fd, w.buf.view_of())?; true }
+             catch { std.sys.IoError { .. } => false }
+    let _c = try { std.sys.Fs.close(move fd)?; true }
+             catch { std.sys.IoError { .. } => false }
+    if !ok { w.failed = true }
+    w.buf.clear()
+}
+
+fn writer_write(mut w: Writer, bytes: [u8]) needs { std.sys.Fs } {
+    if w.failed { return }
+    w.total += bytes.len()
+    if w.buf.len() + bytes.len() > 16384 {
+        writer_flush(mut w)
+        if w.failed { return }
+        if bytes.len() >= 16384 {
+            let fd = try { std.sys.Fs.open(w.path.clone(),
+                                           std.sys.OpenHow.Append)? }
+                     catch { std.sys.IoError { .. } => {
+                         w.failed = true
+                         return
+                     } }
+            let ok = try { std.sys.Fs.write_all(fd, bytes)?; true }
+                     catch { std.sys.IoError { .. } => false }
+            let _c = try { std.sys.Fs.close(move fd)?; true }
+                     catch { std.sys.IoError { .. } => false }
+            if !ok { w.failed = true }
+            return
+        }
+    }
+    w.buf.push_bytes(bytes)
+}
+
+// ---------- external sort: chunk sorter ----------
+// Spill record format everywhere: u32be payload_len, payload.
+// Payload lexicographic order is the sort order.
+
+struct Sorter {
+    buf: std.bytes.Bytes, offsets: Vec<u64>, runs: Vec<str>,
+    chunk_rows: u64, records: u64
+}
+
+fn sorter_new(chunk_rows: u64) -> Sorter {
+    Sorter { buf: std.bytes.Bytes.new(), offsets: [], runs: [],
+             chunk_rows: chunk_rows, records: 0 }
+}
+
+fn cmp_record_at(buf: [u8], a: u64, b: u64) -> i64 {
+    let la = read_u32be(buf, a)
+    let lb = read_u32be(buf, b)
+    cmp_bytes(buf[a + 4..a + 4 + la], buf[b + 4..b + 4 + lb])
+}
+
+fn sorter_flush(mut s: Sorter, mut ctx: Ctx) -> bool
+        needs { std.sys.Fs } {
+    if s.offsets.len() == 0 { return true }
+    let buf = s.buf.view_of()
+    s.offsets.sort_by(|a, b| {
+        let c = cmp_record_at(buf, a, b)
+        if c < 0 { std.Ordering.Less }
+        else if c > 0 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let path = unique_path(mut ctx)
+    if !create_exclusive(path.clone()) {
+        return refuse(mut ctx, "error: cannot create spill file (closed)")
+    }
+    let w = Writer { path: path.clone(), buf: std.bytes.Bytes.new(),
+                     failed: false, total: 0 }
+    for k in 0..s.offsets.len() {
+        let off = s.offsets[k]
+        let len = read_u32be(s.buf.view_of(), off)
+        writer_write(mut w, s.buf.view_of()[off..off + 4 + len])
+    }
+    writer_flush(mut w)
+    if w.failed {
+        return refuse(mut ctx, "error: cannot write spill file (closed)")
+    }
+    ctx.disk_live += w.total
+    if !disk_checkpoint(mut ctx) { return false }
+    s.runs.push(path)
+    s.buf.clear()
+    s.offsets.clear()
+    true
+}
+
+fn sorter_add(mut s: Sorter, mut ctx: Ctx, payload: [u8]) -> bool
+        needs { std.sys.Fs } {
+    if payload.len() > MAX_RECORD {
+        return refuse(mut ctx,
+            "error: record too large (closed; value/row cap exceeded)")
+    }
+    if s.offsets.len() > 0
+        && (s.offsets.len() >= s.chunk_rows
+            || s.buf.len() + 4 + payload.len() > CHUNK_BYTES) {
+        if !sorter_flush(mut s, mut ctx) { return false }
+    }
+    s.offsets.push(s.buf.len())
+    push_u32be(mut s.buf, payload.len())
+    s.buf.push_bytes(payload)
+    s.records += 1
+    true
+}
+
+// ---------- external sort: k-way merge ----------
+
+struct RunReader {
+    path: str, file_pos: u64, buf: std.bytes.Bytes, off: u64,
+    eof: bool, err: bool, cur_off: u64, cur_len: u64, has: bool
+}
+
+fn reader_new(path: str) -> RunReader {
+    RunReader { path: path.clone(), file_pos: 0,
+                buf: std.bytes.Bytes.new(), off: 0, eof: false,
+                err: false, cur_off: 0, cur_len: 0, has: false }
+}
+
+fn reader_fill(mut r: RunReader) needs { std.sys.Fs } {
+    if r.eof || r.err { return }
+    let fd = try { std.sys.Fs.open(r.path.clone(),
+                                   std.sys.OpenHow.Read)? }
+             catch { std.sys.IoError { .. } => {
+                 r.err = true
+                 return
+             } }
+    let n = try { std.sys.Fs.read_at(fd, r.file_pos, READ_CHUNK,
+                                      mut r.buf)? }
+            catch { std.sys.IoError { .. } => {
+                r.err = true
+                0
+            } }
+    let _c = try { std.sys.Fs.close(move fd)?; true }
+             catch { std.sys.IoError { .. } => false }
+    if r.err { return }
+    if n == 0 { r.eof = true } else { r.file_pos += n }
+}
+
+// Advance to the next record. False on IO error / corrupt spill.
+fn reader_advance(mut r: RunReader) -> bool needs { std.sys.Fs } {
+    r.has = false
+    while r.buf.len() - r.off < 4 && !r.eof && !r.err {
+        if r.off > 65536 {
+            r.buf.consume(r.off)
+            r.off = 0
+        }
+        reader_fill(mut r)
+    }
+    if r.err { return false }
+    if r.buf.len() - r.off == 0 { return true }   // clean EOF
+    if r.buf.len() - r.off < 4 { r.err = true; return false }
+    let len = read_u32be(r.buf.view_of(), r.off)
+    if len > MAX_RECORD { r.err = true; return false }
+    while r.buf.len() - r.off < 4 + len && !r.eof && !r.err {
+        if r.off > 0 && (r.off > 65536 || len > 65536) {
+            r.buf.consume(r.off)
+            r.off = 0
+        }
+        reader_fill(mut r)
+    }
+    if r.err || r.buf.len() - r.off < 4 + len {
+        r.err = true
+        return false
+    }
+    r.cur_off = r.off + 4
+    r.cur_len = len
+    r.off += 4 + len
+    r.has = true
+    true
+}
+
+struct Merge {
+    readers: Vec<RunReader>, heap: Vec<u64>
+}
+
+fn merge_less(m: Merge, a: u64, b: u64) -> bool {
+    let ra = m.readers[a]
+    let rb = m.readers[b]
+    let c = cmp_bytes(
+        ra.buf.view_of()[ra.cur_off..ra.cur_off + ra.cur_len],
+        rb.buf.view_of()[rb.cur_off..rb.cur_off + rb.cur_len])
+    if c != 0 { return c < 0 }
+    a < b
+}
+
+fn merge_sift_down(mut m: Merge, start: u64) {
+    let i = start
+    while true {
+        let left = i * 2 + 1
+        let right = left + 1
+        let smallest = i
+        if left < m.heap.len()
+            && merge_less(m, m.heap[left], m.heap[smallest]) {
+            smallest = left
+        }
+        if right < m.heap.len()
+            && merge_less(m, m.heap[right], m.heap[smallest]) {
+            smallest = right
+        }
+        if smallest == i { break }
+        let tmp = m.heap[i]
+        m.heap[i] = m.heap[smallest]
+        m.heap[smallest] = tmp
+        i = smallest
+    }
+}
+
+fn merge_heapify(mut m: Merge) {
+    if m.heap.len() < 2 { return }
+    let i = m.heap.len() / 2
+    while i > 0 {
+        i -= 1
+        merge_sift_down(mut m, i)
+    }
+}
+
+// Open a merge over at most FANIN run files.
+fn merge_open(mut m: Merge, paths: Vec<str>) -> bool
+        needs { std.sys.Fs } {
+    m.readers.clear()
+    m.heap.clear()
+    for i in 0..paths.len() {
+        m.readers.push(reader_new(paths[i].clone()))
+        if !reader_advance(mut m.readers[i]) { return false }
+        if m.readers[i].has { m.heap.push(i) }
+    }
+    merge_heapify(mut m)
+    true
+}
+
+fn merge_peek(m: Merge) -> (bool, u64) {
+    if m.heap.len() == 0 { return (false, 0) }
+    (true, m.heap[0])
+}
+
+// Advance the reader that supplied the last peeked record.
+fn merge_advance_root(mut m: Merge) -> bool needs { std.sys.Fs } {
+    if m.heap.len() == 0 { return true }
+    let idx = m.heap[0]
+    if !reader_advance(mut m.readers[idx]) { return false }
+    if m.readers[idx].has {
+        merge_sift_down(mut m, 0)
+    } else {
+        // drop the root (once per reader; rebuild is cheap)
+        let nh: Vec<u64> = []
+        for i in 1..m.heap.len() { nh.push(m.heap[i]) }
+        m.heap = nh
+        merge_heapify(mut m)
+    }
+    true
+}
+
+// Reduce run count to at most FANIN by intermediate merge passes.
+fn reduce_runs(mut ctx: Ctx, mut paths: Vec<str>) -> bool
+        needs { std.sys.Fs } {
+    while paths.len() > FANIN {
+        let new_paths: Vec<str> = []
+        let start: u64 = 0
+        while start < paths.len() {
+            let end = if start + FANIN < paths.len() {
+                start + FANIN
+            } else { paths.len() }
+            if end - start == 1 {
+                new_paths.push(paths[start].clone())
+            } else {
+                let group: Vec<str> = []
+                for i in start..end { group.push(paths[i].clone()) }
+                let m = Merge { readers: [], heap: [] }
+                if !merge_open(mut m, group) {
+                    return refuse(mut ctx,
+                        "error: cannot read spill file (closed)")
+                }
+                let out_path = unique_path(mut ctx)
+                if !create_exclusive(out_path.clone()) {
+                    return refuse(mut ctx,
+                        "error: cannot create spill file (closed)")
+                }
+                let w = Writer { path: out_path.clone(),
+                                 buf: std.bytes.Bytes.new(),
+                                 failed: false, total: 0 }
+                let hdr = std.bytes.Bytes.new()
+                while true {
+                    let (has, idx) = merge_peek(m)
+                    if !has { break }
+                    let r = m.readers[idx]
+                    hdr.clear()
+                    push_u32be(mut hdr, r.cur_len)
+                    writer_write(mut w, hdr.view_of())
+                    writer_write(mut w,
+                        r.buf.view_of()[r.cur_off..r.cur_off + r.cur_len])
+                    if w.failed {
+                        return refuse(mut ctx,
+                            "error: cannot write spill file (closed)")
+                    }
+                    if !merge_advance_root(mut m) {
+                        return refuse(mut ctx,
+                            "error: cannot read spill file (closed)")
+                    }
+                }
+                writer_flush(mut w)
+                if w.failed {
+                    return refuse(mut ctx,
+                        "error: cannot write spill file (closed)")
+                }
+                ctx.disk_live += w.total
+                if !disk_checkpoint(mut ctx) { return false }
+                for i in start..end {
+                    ctx_remove(mut ctx, paths[i].clone())
+                }
+                new_paths.push(out_path)
+            }
+            start = end
+        }
+        paths.clear()
+        for i in 0..new_paths.len() { paths.push(new_paths[i].clone()) }
+    }
+    true
+}
+
+// ---------- config ----------
+// key db.table col1,col2
+// fk  db.child.col db.parent.col
+// A name part is bare (no dot/space/comma/backtick) or
+// `backtick-quoted` (`` is an escaped backtick), so names with
+// dots/spaces can still be declared. # starts a comment line.
+
+struct RawFk {
+    child_db: Vec<u8>, child_table: Vec<u8>, child_col: Vec<u8>,
+    parent_db: Vec<u8>, parent_table: Vec<u8>, parent_col: Vec<u8>
+}
+
+fn skip_ws(line: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < line.len() && (line[i] == 32 || line[i] == 9) { i += 1 }
+    i
+}
+
+// One name part at pos. Returns (ok, next_pos, name_bytes).
+fn parse_part(line: [u8], pos: u64) -> (bool, u64, Vec<u8>) {
+    let name: Vec<u8> = []
+    if pos >= line.len() { return (false, pos, name) }
+    if line[pos] == 96 {
+        let i = pos + 1
+        while i < line.len() {
+            if line[i] == 96 {
+                if i + 1 < line.len() && line[i + 1] == 96 {
+                    name.push(96)
+                    i += 2
+                } else {
+                    if name.len() == 0 || name.len() > MAX_NAME {
+                        return (false, pos, name)
+                    }
+                    return (true, i + 1, name)
+                }
+            } else {
+                name.push(line[i])
+                i += 1
+            }
+        }
+        return (false, pos, name)
+    }
+    let i = pos
+    while i < line.len() && line[i] != 46 && line[i] != 32
+        && line[i] != 9 && line[i] != 44 && line[i] != 96 {
+        name.push(line[i])
+        i += 1
+    }
+    if name.len() == 0 || name.len() > MAX_NAME {
+        return (false, pos, name)
+    }
+    (true, i, name)
+}
+
+// Dotted qualified name with exactly `want` parts.
+fn parse_qualified(line: [u8], pos: u64, want: u64,
+                   mut parts: Vec<Vec<u8>>) -> (bool, u64) {
+    let i = pos
+    let count: u64 = 0
+    while true {
+        let (ok, next, name) = parse_part(line, i)
+        if !ok { return (false, pos) }
+        parts.push(name)
+        count += 1
+        i = next
+        if i < line.len() && line[i] == 46 {
+            if count >= want { return (false, pos) }
+            i += 1
+            continue
+        }
+        break
+    }
+    if count != want { return (false, pos) }
+    (true, i)
+}
+
+fn find_table(ctx: Ctx, db: [u8], name: [u8]) -> (bool, u64) {
+    for i in 0..ctx.tables.len() {
+        if bytes_eq(ctx.tables[i].db, db)
+            && bytes_eq(ctx.tables[i].name, name) {
+            return (true, i)
+        }
+    }
+    (false, 0)
+}
+
+// Find or register a table; (ok, index), ok=false at the cap.
+fn get_or_create_table(mut ctx: Ctx, db: [u8], name: [u8])
+        -> (bool, u64) {
+    let (found, ti) = find_table(ctx, db, name)
+    if found { return (true, ti) }
+    if ctx.tables.len() >= MAX_TABLES { return (false, 0) }
+    let dbv: Vec<u8> = []
+    for i in 0..db.len() { dbv.push(db[i]) }
+    let namev: Vec<u8> = []
+    for i in 0..name.len() { namev.push(name[i]) }
+    ctx.tables.push(new_table(dbv, namev))
+    (true, ctx.tables.len() - 1)
+}
+
+fn parse_config(mut ctx: Ctx, data: [u8]) -> bool {
+    let raw_fks: Vec<RawFk> = []
+    let pos: u64 = 0
+    let lineno: u64 = 0
+    while pos <= data.len() {
+        // one line [pos, eol)
+        let eol = pos
+        while eol < data.len() && data[eol] != 10 { eol += 1 }
+        let line = data[pos..eol]
+        if line.len() > 0 && line[line.len() - 1] == 13 {
+            line = line[0..line.len() - 1]
+        }
+        lineno += 1
+        let next_pos = if eol < data.len() { eol + 1 } else { eol + 1 }
+        let i = skip_ws(line, 0)
+        if i < line.len() && line[i] != 35 {
+            // directive word
+            let wstart = i
+            while i < line.len() && line[i] >= 97 && line[i] <= 122 {
+                i += 1
+            }
+            let word = line[wstart..i]
+            let bad = "error: bad config line "
+            let badmsg = bad.clone()
+            std.text.push_u64(mut badmsg, lineno)
+            badmsg.push(" (closed; want: key db.table col1,col2 | fk db.child.col db.parent.col)")
+            if eq_ascii(word, "key") {
+                i = skip_ws(line, i)
+                let parts: Vec<Vec<u8>> = []
+                let (ok, ni) = parse_qualified(line, i, 2, mut parts)
+                if !ok { return refuse(mut ctx, badmsg) }
+                i = skip_ws(line, ni)
+                let key_names: Vec<Vec<u8>> = []
+                while true {
+                    let (ok2, ni2, cname) = parse_part(line, i)
+                    if !ok2 { return refuse(mut ctx, badmsg) }
+                    for k in 0..key_names.len() {
+                        if bytes_eq(key_names[k], cname) {
+                            return refuse(mut ctx,
+                                "error: duplicate key column in config (closed)")
+                        }
+                    }
+                    key_names.push(cname)
+                    if key_names.len() > MAX_KEY_COLS {
+                        return refuse(mut ctx,
+                            "error: too many key columns (closed)")
+                    }
+                    i = skip_ws(line, ni2)
+                    if i < line.len() && line[i] == 44 {
+                        i = skip_ws(line, i + 1)
+                        continue
+                    }
+                    break
+                }
+                if i != line.len() { return refuse(mut ctx, badmsg) }
+                let (exists, _ti) = find_table(ctx, parts[0], parts[1])
+                if exists {
+                    return refuse(mut ctx,
+                        "error: duplicate key declaration for a table in config (closed)")
+                }
+                if ctx.tables.len() >= MAX_TABLES {
+                    return refuse(mut ctx,
+                        "error: too many tables in config (closed)")
+                }
+                let t = new_table(parts[0].clone(),
+                                  parts[1].clone())
+                t.key_names = key_names
+                t.config_key = true
+                ctx.tables.push(t)
+            } else if eq_ascii(word, "fk") {
+                i = skip_ws(line, i)
+                let child: Vec<Vec<u8>> = []
+                let (ok, ni) = parse_qualified(line, i, 3, mut child)
+                if !ok { return refuse(mut ctx, badmsg) }
+                i = skip_ws(line, ni)
+                let parent: Vec<Vec<u8>> = []
+                let (ok2, ni2) = parse_qualified(line, i, 3, mut parent)
+                if !ok2 { return refuse(mut ctx, badmsg) }
+                i = skip_ws(line, ni2)
+                if i != line.len() { return refuse(mut ctx, badmsg) }
+                if raw_fks.len() >= MAX_FKS {
+                    return refuse(mut ctx,
+                        "error: too many foreign keys in config (closed)")
+                }
+                raw_fks.push(RawFk {
+                    child_db: child[0].clone(),
+                    child_table: child[1].clone(),
+                    child_col: child[2].clone(),
+                    parent_db: parent[0].clone(),
+                    parent_table: parent[1].clone(),
+                    parent_col: parent[2].clone()
+                })
+            } else {
+                return refuse(mut ctx, badmsg)
+            }
+        }
+        if eol >= data.len() { break }
+        pos = next_pos
+    }
+    if ctx.tables.len() == 0 && raw_fks.len() == 0 {
+        return refuse(mut ctx,
+            "error: config declares nothing (closed; omit --config to use schema keys)")
+    }
+    for f in 0..raw_fks.len() {
+        // FK tables need no key declaration in v2 (the schema
+        // carries keys); absent-from-both-schemas is refused
+        // after ingest as a likely wrong pairing
+        let (cok, ct) = get_or_create_table(
+            mut ctx, raw_fks[f].child_db, raw_fks[f].child_table)
+        let (pok, pt) = get_or_create_table(
+            mut ctx, raw_fks[f].parent_db,
+            raw_fks[f].parent_table)
+        if !cok || !pok {
+            return refuse(mut ctx,
+                "error: too many tables (closed; schema cap exceeded)")
+        }
+        if ct == pt && bytes_eq(raw_fks[f].child_col,
+                                raw_fks[f].parent_col) {
+            return refuse(mut ctx,
+                "error: fk child and parent are the same column (closed)")
+        }
+        for g in 0..ctx.fks.len() {
+            if ctx.fks[g].child_table == ct
+                && ctx.fks[g].parent_table == pt
+                && bytes_eq(ctx.fks[g].child_col, raw_fks[f].child_col)
+                && bytes_eq(ctx.fks[g].parent_col,
+                            raw_fks[f].parent_col) {
+                return refuse(mut ctx,
+                    "error: duplicate fk in config (closed)")
+            }
+        }
+        ctx.fks.push(Fk {
+            child_table: ct, child_col: raw_fks[f].child_col.clone(),
+            parent_table: pt,
+            parent_col: raw_fks[f].parent_col.clone(),
+            orphans_old: 0, orphans_new: 0,
+            nonnull_old: 0, nonnull_new: 0,
+            schema_old: false, schema_new: false,
+            from_config: true
+        })
+    }
+    true
+}
+
+// ---------- ingest one --snapshot stream (v2) ----------
+// Value record payload: table u16be, row u64be, col u32be,
+// kind u8, value_len u32be, canonical value bytes.
+// The stream must start with the version header, carry schema
+// lines from CREATE TABLE, and end with a completion receipt
+// digesting every preceding byte; anything else -- a v1
+// --values stream, a truncated prefix, a spliced schema, a
+// count mismatch -- refuses closed. Incomplete is never a diff.
+
+fn kind_code(field: [u8]) -> u64 {
+    if eq_ascii(field, "string") { return K_STRING }
+    if eq_ascii(field, "bytes") { return K_BYTES }
+    if eq_ascii(field, "number") { return K_NUMBER }
+    if eq_ascii(field, "bool") { return K_BOOL }
+    if eq_ascii(field, "null") { return K_NULL }
+    if eq_ascii(field, "default") { return K_DEFAULT }
+    0
+}
+
+fn starts_with_lit(line: [u8], lit: str) -> bool {
+    if line.len() < lit.len() { return false }
+    for i in 0..lit.len() {
+        if line[i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+fn split_ranges(field: [u8], sep: u8, mut starts: Vec<u64>,
+                mut ends: Vec<u64>) {
+    starts.clear()
+    ends.clear()
+    starts.push(0)
+    for i in 0..field.len() {
+        if field[i] == sep {
+            ends.push(i)
+            starts.push(i + 1)
+        }
+    }
+    ends.push(field.len())
+}
+
+fn decode_name(field: [u8]) -> (bool, Vec<u8>) {
+    decode_capped(field, MAX_NAME)
+}
+
+fn decode_capped(field: [u8], cap: u64) -> (bool, Vec<u8>) {
+    let out: Vec<u8> = []
+    if field.len() == 0 || field.len() % 2 != 0
+        || field.len() / 2 > cap {
+        return (false, out)
+    }
+    let bytes = std.bytes.Bytes.new()
+    if !decode_hex_into(field, mut bytes) { return (false, out) }
+    let v = bytes.view_of()
+    for i in 0..v.len() { out.push(v[i]) }
+    (true, out)
+}
+
+fn parse_u64_field(field: [u8]) -> (bool, u64) {
+    if field.len() == 0 || field.len() > 18 { return (false, 0) }
+    let v: u64 = 0
+    for i in 0..field.len() {
+        if !is_digit(field[i]) { return (false, 0) }
+        v = v * 10 + (field[i] - 48).to_u64()
+    }
+    (true, v)
+}
+
+fn table_schema(ctx: Ctx, ti: u64, is_new: bool) -> bool {
+    if is_new { ctx.tables[ti].schema_new }
+    else { ctx.tables[ti].schema_old }
+}
+
+fn col_schema(ctx: Ctx, cid: u64, is_new: bool) -> bool {
+    if is_new { ctx.cols[cid].schema_new }
+    else { ctx.cols[cid].schema_old }
+}
+
+// Clear one snapshot's schema for a table (DROP of an empty
+// table, or re-CREATE after such a drop).
+fn clear_table_schema(mut ctx: Ctx, ti: u64, is_new: bool) {
+    if is_new {
+        ctx.tables[ti].schema_new = false
+        ctx.tables[ti].pk_new.clear()
+        ctx.tables[ti].idx_new.clear()
+    } else {
+        ctx.tables[ti].schema_old = false
+        ctx.tables[ti].pk_old.clear()
+        ctx.tables[ti].idx_old.clear()
+    }
+    for k in 0..ctx.tables[ti].col_ids.len() {
+        let c = ctx.tables[ti].col_ids[k]
+        if is_new { ctx.cols[c].schema_new = false }
+        else { ctx.cols[c].schema_old = false }
+    }
+    for f in 0..ctx.fks.len() {
+        if ctx.fks[f].child_table == ti {
+            if is_new { ctx.fks[f].schema_new = false }
+            else { ctx.fks[f].schema_old = false }
+        }
+    }
+    for f in 0..ctx.comp_fks.len() {
+        if ctx.comp_fks[f].child_table == ti {
+            if is_new { ctx.comp_fks[f].schema_new = false }
+            else { ctx.comp_fks[f].schema_old = false }
+        }
+    }
+}
+
+fn type_is_numeric(desc: str) -> bool {
+    let b = std.bytes.of_str(desc)
+    let end: u64 = 0
+    while end < b.len() && b[end] != 32 && b[end] != 40 {
+        end += 1
+    }
+    let typ = b[0..end]
+    eq_ascii(typ, "int") || eq_ascii(typ, "bigint")
+        || eq_ascii(typ, "smallint") || eq_ascii(typ, "tinyint")
+        || eq_ascii(typ, "mediumint") || eq_ascii(typ, "decimal")
+        || eq_ascii(typ, "float") || eq_ascii(typ, "double")
+        || eq_ascii(typ, "bit") || eq_ascii(typ, "serial")
+        || eq_ascii(typ, "year")
+}
+
+fn schema_refuse(mut ctx: Ctx) -> bool {
+    refuse(mut ctx,
+        "error: malformed schema line in snapshot stream (closed)")
+}
+
+fn register_schema_line(mut ctx: Ctx, is_new: bool, line: [u8],
+                        fs: Vec<u64>, fe: Vec<u64>) -> bool {
+    if fs.len() != 7 { return schema_refuse(mut ctx) }
+    let (okdb, db) = decode_name(line[fs[1]..fe[1]])
+    let (okt, tname) = decode_name(line[fs[2]..fe[2]])
+    if !okdb || !okt { return schema_refuse(mut ctx) }
+    let (okti, ti) = get_or_create_table(mut ctx, db, tname)
+    if !okti {
+        return refuse(mut ctx,
+            "error: too many tables (closed; schema cap exceeded)")
+    }
+    if table_schema(ctx, ti, is_new) {
+        let has_rows = if is_new { ctx.tables[ti].seen_new }
+                       else { ctx.tables[ti].seen_old }
+        if has_rows {
+            return refuse_table(mut ctx,
+                "error: schema redefined after rows for table ",
+                ti, " (closed)")
+        }
+        clear_table_schema(mut ctx, ti, is_new)
+    }
+    ctx.tables[ti].placeholder = false
+    if is_new { ctx.tables[ti].schema_new = true }
+    else { ctx.tables[ti].schema_old = true }
+    // columns: name_hex:type_desc_hex,...
+    let cs: Vec<u64> = []
+    let ce: Vec<u64> = []
+    split_ranges(line[fs[3]..fe[3]], 44, mut cs, mut ce)
+    let cols_field = line[fs[3]..fe[3]]
+    if cs.len() > MAX_COLS_PER_TABLE {
+        return refuse(mut ctx,
+            "error: too many columns (closed; schema cap exceeded)")
+    }
+    for e in 0..cs.len() {
+        let entry = cols_field[cs[e]..ce[e]]
+        let ps: Vec<u64> = []
+        let pe: Vec<u64> = []
+        split_ranges(entry, 58, mut ps, mut pe)
+        if ps.len() != 2 { return schema_refuse(mut ctx) }
+        let (okn, cname) = decode_name(entry[ps[0]..pe[0]])
+        let (okd, desc_bytes) =
+            decode_capped(entry[ps[1]..pe[1]], 8192)
+        if !okn || !okd || !valid_utf8(desc_bytes) {
+            return schema_refuse(mut ctx)
+        }
+        let desc = name_str(desc_bytes)
+        if desc.len() == 0 || desc.len() > 8192 {
+            return schema_refuse(mut ctx)
+        }
+        // find or register the column
+        let cid: u64 = 0
+        let found = false
+        for k in 0..ctx.tables[ti].col_ids.len() {
+            let c = ctx.tables[ti].col_ids[k]
+            if bytes_eq(ctx.cols[c].name, cname) {
+                cid = c
+                found = true
+                break
+            }
+        }
+        if !found {
+            if ctx.cols.len() >= MAX_COLS {
+                return refuse(mut ctx,
+                    "error: too many columns (closed; schema cap exceeded)")
+            }
+            cid = ctx.cols.len()
+            ctx.cols.push(Col {
+                table: ti, name: cname.clone(),
+                hex: hex_of(cname),
+                seen_old: false, seen_new: false, changed: 0,
+                schema_old: false, schema_new: false,
+                type_old: "", type_new: ""
+            })
+            ctx.tables[ti].col_ids.push(cid)
+        }
+        if col_schema(ctx, cid, is_new) {
+            return schema_refuse(mut ctx)
+        }
+        if is_new {
+            ctx.cols[cid].schema_new = true
+            ctx.cols[cid].type_new = desc
+        } else {
+            ctx.cols[cid].schema_old = true
+            ctx.cols[cid].type_old = desc
+        }
+    }
+    // primary key: - or name_hex,...
+    let pk_field = line[fs[4]..fe[4]]
+    let pk: Vec<Vec<u8>> = []
+    if !eq_ascii(pk_field, "-") {
+        let ps: Vec<u64> = []
+        let pe: Vec<u64> = []
+        split_ranges(pk_field, 44, mut ps, mut pe)
+        if ps.len() > MAX_KEY_COLS {
+            return refuse(mut ctx,
+                "error: too many key columns (closed)")
+        }
+        for e in 0..ps.len() {
+            let (okn, cname) =
+                decode_name(pk_field[ps[e]..pe[e]])
+            if !okn { return schema_refuse(mut ctx) }
+            for k in 0..pk.len() {
+                if bytes_eq(pk[k], cname) {
+                    return schema_refuse(mut ctx)
+                }
+            }
+            let (foundc, cid) = find_col_id(ctx, ti, cname)
+            if !foundc || !col_schema(ctx, cid, is_new) {
+                return schema_refuse(mut ctx)
+            }
+            pk.push(cname)
+        }
+    }
+    if is_new { ctx.tables[ti].pk_new = pk }
+    else { ctx.tables[ti].pk_old = pk }
+    // foreign keys: - or groups (;) of pairs (,)
+    // child_hex>refdb_hex.reftable_hex.refcol_hex
+    let fk_field = line[fs[5]..fe[5]]
+    if !eq_ascii(fk_field, "-") {
+    let gs: Vec<u64> = []
+    let ge: Vec<u64> = []
+    split_ranges(fk_field, 59, mut gs, mut ge)
+    for g in 0..gs.len() {
+        let group = fk_field[gs[g]..ge[g]]
+        let ps: Vec<u64> = []
+        let pe: Vec<u64> = []
+        split_ranges(group, 44, mut ps, mut pe)
+        let child_cols: Vec<Vec<u8>> = []
+        let parent_cols: Vec<Vec<u8>> = []
+        let parent_ti: u64 = 0
+        let have_parent = false
+        for e in 0..ps.len() {
+            let pair = group[ps[e]..pe[e]]
+            let as_: Vec<u64> = []
+            let ae: Vec<u64> = []
+            split_ranges(pair, 62, mut as_, mut ae)
+            if as_.len() != 2 { return schema_refuse(mut ctx) }
+            let (okc, child_col) =
+                decode_name(pair[as_[0]..ae[0]])
+            if !okc { return schema_refuse(mut ctx) }
+            let (foundc, cid) = find_col_id(ctx, ti, child_col)
+            if !foundc || !col_schema(ctx, cid, is_new) {
+                return schema_refuse(mut ctx)
+            }
+            let refpart = pair[as_[1]..ae[1]]
+            let rs: Vec<u64> = []
+            let re: Vec<u64> = []
+            split_ranges(refpart, 46, mut rs, mut re)
+            if rs.len() != 3 { return schema_refuse(mut ctx) }
+            let (ok1, pdb) = decode_name(refpart[rs[0]..re[0]])
+            let (ok2, ptbl) = decode_name(refpart[rs[1]..re[1]])
+            let (ok3, pcol) = decode_name(refpart[rs[2]..re[2]])
+            if !ok1 || !ok2 || !ok3 {
+                return schema_refuse(mut ctx)
+            }
+            let (okpt, pti) =
+                get_or_create_table(mut ctx, pdb, ptbl)
+            if !okpt {
+                return refuse(mut ctx,
+                    "error: too many tables (closed; schema cap exceeded)")
+            }
+            if !have_parent {
+                parent_ti = pti
+                have_parent = true
+                if !table_schema(ctx, pti, false)
+                    && !table_schema(ctx, pti, true)
+                    && !ctx.tables[pti].config_key {
+                    ctx.tables[pti].placeholder = true
+                }
+            } else if pti != parent_ti {
+                return schema_refuse(mut ctx)
+            }
+            child_cols.push(child_col)
+            parent_cols.push(pcol)
+        }
+        if child_cols.len() == 1 {
+            // single-column FK: orphan-checked
+            let fi: u64 = 0
+            let found = false
+            for f in 0..ctx.fks.len() {
+                if ctx.fks[f].child_table == ti
+                    && ctx.fks[f].parent_table == parent_ti
+                    && bytes_eq(ctx.fks[f].child_col,
+                                child_cols[0])
+                    && bytes_eq(ctx.fks[f].parent_col,
+                                parent_cols[0]) {
+                    fi = f
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                if ctx.fks.len() >= MAX_FKS {
+                    return refuse(mut ctx,
+                        "error: too many foreign keys (closed)")
+                }
+                fi = ctx.fks.len()
+                ctx.fks.push(Fk {
+                    child_table: ti,
+                    child_col: child_cols[0].clone(),
+                    parent_table: parent_ti,
+                    parent_col: parent_cols[0].clone(),
+                    orphans_old: 0, orphans_new: 0,
+                    nonnull_old: 0, nonnull_new: 0,
+                    schema_old: false, schema_new: false,
+                    from_config: false
+                })
+            }
+            let already = if is_new { ctx.fks[fi].schema_new }
+                          else { ctx.fks[fi].schema_old }
+            if already { return schema_refuse(mut ctx) }
+            if is_new { ctx.fks[fi].schema_new = true }
+            else { ctx.fks[fi].schema_old = true }
+        } else {
+            let fi: u64 = 0
+            let found = false
+            for f in 0..ctx.comp_fks.len() {
+                if ctx.comp_fks[f].child_table != ti
+                    || ctx.comp_fks[f].parent_table != parent_ti
+                    || ctx.comp_fks[f].child_cols.len()
+                        != child_cols.len() {
+                    continue
+                }
+                let same = true
+                for k in 0..child_cols.len() {
+                    if !bytes_eq(ctx.comp_fks[f].child_cols[k],
+                                 child_cols[k])
+                        || !bytes_eq(
+                            ctx.comp_fks[f].parent_cols[k],
+                            parent_cols[k]) {
+                        same = false
+                    }
+                }
+                if same {
+                    fi = f
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                if ctx.comp_fks.len() >= MAX_FKS {
+                    return refuse(mut ctx,
+                        "error: too many foreign keys (closed)")
+                }
+                fi = ctx.comp_fks.len()
+                ctx.comp_fks.push(CompFk {
+                    child_table: ti, child_cols: child_cols,
+                    parent_table: parent_ti,
+                    parent_cols: parent_cols,
+                    schema_old: false, schema_new: false
+                })
+            }
+            let already = if is_new {
+                ctx.comp_fks[fi].schema_new
+            } else { ctx.comp_fks[fi].schema_old }
+            if already { return schema_refuse(mut ctx) }
+            if is_new { ctx.comp_fks[fi].schema_new = true }
+            else { ctx.comp_fks[fi].schema_old = true }
+        }
+    }
+    }
+    // indexes: - or hex(descriptor) joined by ; (UNIQUE/INDEX/
+    // FULLTEXT/SPATIAL; descriptor is printable, literal-free:
+    // name/column hex, prefix/direction, using/visibility,
+    // SHA-256 for functional parts and other options)
+    let idx_field = line[fs[6]..fe[6]]
+    let idxs: Vec<str> = []
+    if !eq_ascii(idx_field, "-") {
+        let is_: Vec<u64> = []
+        let ie: Vec<u64> = []
+        split_ranges(idx_field, 59, mut is_, mut ie)
+        if is_.len() > MAX_INDEXES_PER_TABLE {
+            return refuse(mut ctx,
+                "error: too many indexes (closed; schema cap exceeded)")
+        }
+        for e in 0..is_.len() {
+            let (okd, desc_bytes) =
+                decode_capped(idx_field[is_[e]..ie[e]], 65536)
+            if !okd || !valid_utf8(desc_bytes) {
+                return schema_refuse(mut ctx)
+            }
+            let desc = name_str(desc_bytes)
+            let db = std.bytes.of_str(desc.clone())
+            let kind_ok = starts_with_lit(db, "unique:")
+                || starts_with_lit(db, "index:")
+                || starts_with_lit(db, "fulltext:")
+                || starts_with_lit(db, "spatial:")
+            let ctrl = false
+            for k in 0..db.len() {
+                if db[k] < 32 || db[k] == 127 { ctrl = true }
+            }
+            if !kind_ok || ctrl || desc.len() == 0 {
+                return schema_refuse(mut ctx)
+            }
+            idxs.push(desc)
+        }
+    }
+    if is_new { ctx.tables[ti].idx_new = idxs }
+    else { ctx.tables[ti].idx_old = idxs }
+    true
+}
+
+struct StreamState {
+    header: bool, receipt: bool, records: u64, parser: str
+}
+
+fn receipt_refuse(mut ctx: Ctx, why: str) -> bool {
+    let msg = "error: incomplete or mismatched snapshot stream: "
+    msg.push(why.clone())
+    msg.push(" (closed; re-run mask --snapshot, do not compare a truncated stream)")
+    refuse(mut ctx, msg)
+}
+
+fn field_value(field: [u8], prefix: str) -> (bool, u64) {
+    // returns (ok, offset of value within field)
+    if !starts_with_lit(field, prefix) { return (false, 0) }
+    (true, prefix.len())
+}
+
+fn register_receipt_line(mut ctx: Ctx, is_new: bool, line: [u8],
+                         fs: Vec<u64>, fe: Vec<u64>,
+                         mut state: StreamState,
+                         stream_digest: str) -> bool {
+    if fs.len() != 8 {
+        return receipt_refuse(mut ctx, "bad receipt")
+    }
+    if !eq_ascii(line[fs[1]..fe[1]], "3") {
+        return receipt_refuse(mut ctx, "receipt version")
+    }
+    let (okp, poff) = field_value(line[fs[2]..fe[2]], "parser=")
+    if !okp
+        || !eq_ascii(line[fs[2] + poff..fe[2]], state.parser) {
+        return receipt_refuse(mut ctx, "parser mismatch")
+    }
+    let (oki, ioff) =
+        field_value(line[fs[3]..fe[3]], "input_sha256=")
+    if !oki || fe[3] - (fs[3] + ioff) != 64 {
+        return receipt_refuse(mut ctx, "bad input digest")
+    }
+    for i in fs[3] + ioff..fe[3] {
+        if hex_val(line[i]) < 0 {
+            return receipt_refuse(mut ctx, "bad input digest")
+        }
+    }
+    let (oks, soff) =
+        field_value(line[fs[4]..fe[4]], "stream_sha256=")
+    if !oks
+        || !hex_eq_ci(line[fs[4] + soff..fe[4]],
+                      std.bytes.of_str(stream_digest)) {
+        return receipt_refuse(mut ctx,
+            "stream digest mismatch (truncated or spliced)")
+    }
+    let (okr, roff) = field_value(line[fs[5]..fe[5]], "records=")
+    let (okr2, records) =
+        parse_u64_field(line[fs[5] + roff..fe[5]])
+    if !okr || !okr2 || records != state.records {
+        return receipt_refuse(mut ctx, "record count mismatch")
+    }
+    let (okt, toff) = field_value(line[fs[6]..fe[6]], "tables=")
+    let (okt2, tables_n) =
+        parse_u64_field(line[fs[6] + toff..fe[6]])
+    if !okt || !okt2 {
+        return receipt_refuse(mut ctx, "bad table count")
+    }
+    let (okw, woff) = field_value(line[fs[7]..fe[7]], "rows=")
+    if !okw { return receipt_refuse(mut ctx, "bad rows") }
+    let rows_field = line[fs[7] + woff..fe[7]]
+    if !eq_ascii(rows_field, "-") {
+        let es: Vec<u64> = []
+        let ee: Vec<u64> = []
+        split_ranges(rows_field, 44, mut es, mut ee)
+        for e in 0..es.len() {
+            let entry = rows_field[es[e]..ee[e]]
+            let cs: Vec<u64> = []
+            let ce: Vec<u64> = []
+            split_ranges(entry, 58, mut cs, mut ce)
+            if cs.len() != 2 {
+                return receipt_refuse(mut ctx, "bad rows entry")
+            }
+            let namepart = entry[cs[0]..ce[0]]
+            let ds: Vec<u64> = []
+            let de: Vec<u64> = []
+            split_ranges(namepart, 46, mut ds, mut de)
+            if ds.len() != 2 {
+                return receipt_refuse(mut ctx, "bad rows entry")
+            }
+            let (okdb, db) = decode_name(namepart[ds[0]..de[0]])
+            let (okt3, tname) =
+                decode_name(namepart[ds[1]..de[1]])
+            let (okn, nrows) =
+                parse_u64_field(entry[cs[1]..ce[1]])
+            if !okdb || !okt3 || !okn {
+                return receipt_refuse(mut ctx, "bad rows entry")
+            }
+            let (foundt, ti) = find_table(ctx, db, tname)
+            if !foundt || !table_schema(ctx, ti, is_new) {
+                return receipt_refuse(mut ctx,
+                    "receipt rows for a table not in schema")
+            }
+            let already = if is_new {
+                ctx.tables[ti].in_receipt_new
+            } else { ctx.tables[ti].in_receipt_old }
+            if already {
+                return receipt_refuse(mut ctx,
+                    "duplicate receipt rows entry")
+            }
+            if is_new {
+                ctx.tables[ti].in_receipt_new = true
+                ctx.tables[ti].receipt_rows_new = nrows
+            } else {
+                ctx.tables[ti].in_receipt_old = true
+                ctx.tables[ti].receipt_rows_old = nrows
+            }
+        }
+    }
+    let schema_tables: u64 = 0
+    for ti in 0..ctx.tables.len() {
+        if table_schema(ctx, ti, is_new) {
+            schema_tables += 1
+            let in_receipt = if is_new {
+                ctx.tables[ti].in_receipt_new
+            } else { ctx.tables[ti].in_receipt_old }
+            if !in_receipt {
+                return receipt_refuse(mut ctx,
+                    "receipt missing a schema table")
+            }
+        }
+    }
+    if schema_tables != tables_n {
+        return receipt_refuse(mut ctx, "table count mismatch")
+    }
+    state.receipt = true
+    true
+}
+
+fn process_stream_line(mut ctx: Ctx, is_new: bool, line_in: [u8],
+                       mut sorter: Sorter,
+                       mut scratch: std.bytes.Bytes,
+                       mut scratch2: std.bytes.Bytes,
+                       mut state: StreamState,
+                       stream_digest: str) -> bool
+        needs { std.sys.Fs } {
+    let line = line_in
+    if line.len() > 0 && line[line.len() - 1] == 13 {
+        line = line[0..line.len() - 1]
+    }
+    if state.receipt {
+        return receipt_refuse(mut ctx, "data after receipt")
+    }
+    if line.len() == 0 {
+        return refuse(mut ctx,
+            "error: blank line in snapshot stream (closed)")
+    }
+    let fs: Vec<u64> = []
+    let fe: Vec<u64> = []
+    split_ranges(line, 9, mut fs, mut fe)
+    if !state.header {
+        // first line must be the version header; a v1 --values
+        // stream (no schema, no receipt) refuses here
+        if fs.len() != 4
+            || !eq_ascii(line[fs[0]..fe[0]],
+                         "!blood-delta-stream")
+            || !eq_ascii(line[fs[1]..fe[1]], "3") {
+            return refuse(mut ctx,
+                "error: not a v3 snapshot stream (closed; re-produce inputs with mask --snapshot; v2/--values streams are not accepted)")
+        }
+        let pname = line[fs[2]..fe[2]]
+        let pver = line[fs[3]..fe[3]]
+        if pname.len() == 0 || pname.len() > 64
+            || pver.len() == 0 || pver.len() > 16 {
+            return refuse(mut ctx,
+                "error: bad snapshot stream header (closed)")
+        }
+        for i in 0..pname.len() {
+            let b = pname[i]
+            let okb = (b >= 97 && b <= 122)
+                || (b >= 65 && b <= 90) || is_digit(b)
+                || b == 45 || b == 95 || b == 46
+            if !okb {
+                return refuse(mut ctx,
+                    "error: bad snapshot stream header (closed)")
+            }
+        }
+        for i in 0..pver.len() {
+            if !is_digit(pver[i]) {
+                return refuse(mut ctx,
+                    "error: bad snapshot stream header (closed)")
+            }
+        }
+        // parser pin: exactly blood-mask/9, both streams.
+        // Another parser/version may read literals or schema
+        // differently; diffing across parsers could invent or
+        // hide differences, so it refuses closed.
+        if !eq_ascii(pname, "blood-mask")
+            || !eq_ascii(pver, "9") {
+            return refuse(mut ctx,
+                "error: snapshot parser not pinned blood-mask/9 (closed; re-produce both inputs with the pinned mask --snapshot)")
+        }
+        let parser = name_str(pname)
+        parser.push("/")
+        parser.push(name_str(pver))
+        state.parser = parser
+        state.header = true
+        return true
+    }
+    if line[0] == 33 {
+        if eq_ascii(line[fs[0]..fe[0]], "!schema") {
+            return register_schema_line(mut ctx, is_new, line,
+                                        fs, fe)
+        }
+        if eq_ascii(line[fs[0]..fe[0]], "!drop") {
+            if fs.len() != 3 { return schema_refuse(mut ctx) }
+            let (okdb, db) = decode_name(line[fs[1]..fe[1]])
+            let (okt, tname) = decode_name(line[fs[2]..fe[2]])
+            if !okdb || !okt { return schema_refuse(mut ctx) }
+            let (foundt, ti) = find_table(ctx, db, tname)
+            if !foundt || !table_schema(ctx, ti, is_new) {
+                return schema_refuse(mut ctx)
+            }
+            let has_rows = if is_new { ctx.tables[ti].seen_new }
+                           else { ctx.tables[ti].seen_old }
+            if has_rows {
+                return refuse_table(mut ctx,
+                    "error: dropped table with rows in stream: ",
+                    ti, " (closed)")
+            }
+            clear_table_schema(mut ctx, ti, is_new)
+            return true
+        }
+        if eq_ascii(line[fs[0]..fe[0]], "!receipt") {
+            return register_receipt_line(mut ctx, is_new, line,
+                                         fs, fe, mut state,
+                                         stream_digest)
+        }
+        return refuse(mut ctx,
+            "error: unknown control line in snapshot stream (closed)")
+    }
+    // value line: exactly 6 fields, table/column in schema
+    if fs.len() != 6 {
+        return refuse(mut ctx,
+            "error: malformed value line, want 6 tab-separated fields (closed)")
+    }
+    let db_f = line[fs[0]..fe[0]]
+    let table_f = line[fs[1]..fe[1]]
+    let col_f = line[fs[2]..fe[2]]
+    let row_f = line[fs[3]..fe[3]]
+    let kind_f = line[fs[4]..fe[4]]
+    let val_f = line[fs[5]..fe[5]]
+    let ti: u64 = 0
+    let found_table = false
+    for t in 0..ctx.tables.len() {
+        if hex_eq_ci(db_f, ctx.tables[t].db_hex)
+            && hex_eq_ci(table_f, ctx.tables[t].table_hex) {
+            ti = t
+            found_table = true
+            break
+        }
+    }
+    if !found_table || !table_schema(ctx, ti, is_new) {
+        return refuse(mut ctx,
+            "error: value for a table not in the snapshot schema (closed; wrong schema/stream pairing)")
+    }
+    let cid: u64 = 0
+    let found_col = false
+    for k in 0..ctx.tables[ti].col_ids.len() {
+        let c = ctx.tables[ti].col_ids[k]
+        if hex_eq_ci(col_f, ctx.cols[c].hex) {
+            cid = c
+            found_col = true
+            break
+        }
+    }
+    if !found_col || !col_schema(ctx, cid, is_new) {
+        return refuse_table(mut ctx,
+            "error: value for a column not in the schema of table ",
+            ti, " (closed; wrong schema/stream pairing)")
+    }
+    if is_new {
+        ctx.tables[ti].seen_new = true
+        ctx.cols[cid].seen_new = true
+    } else {
+        ctx.tables[ti].seen_old = true
+        ctx.cols[cid].seen_old = true
+    }
+    let (okr, row) = parse_u64_field(row_f)
+    if !okr {
+        return refuse(mut ctx,
+            "error: bad row number in snapshot stream (closed)")
+    }
+    let kind = kind_code(kind_f)
+    if kind == 0 {
+        return refuse(mut ctx,
+            "error: unknown value kind in snapshot stream (closed)")
+    }
+    // canonical stored kind: bytes in a numeric column is the
+    // integer; bytes elsewhere is exact bytes, unified with
+    // string (0x64 == 'd' in a blob, 0x64 != 0x0064)
+    let stored_kind = kind
+    if kind == K_BYTES {
+        let desc = if is_new { ctx.cols[cid].type_new.clone() }
+                   else { ctx.cols[cid].type_old.clone() }
+        stored_kind = if type_is_numeric(desc) { K_NUMBER }
+                      else { K_STRING }
+    }
+    scratch.clear()
+    push_u16be(mut scratch, ti)
+    push_u64be(mut scratch, row)
+    push_u32be(mut scratch, cid)
+    scratch.push_byte(stored_kind.to_u8())
+    push_u32be(mut scratch, 0)   // value_len placeholder at 15..19
+    if kind == K_STRING || kind == K_BYTES {
+        if val_f.len() % 2 != 0 || val_f.len() / 2 > MAX_VALUE {
+            return refuse(mut ctx,
+                "error: string/bytes value too large or bad hex (closed)")
+        }
+        if stored_kind == K_NUMBER {
+            // bytes -> integer via exact hex canonicalisation
+            scratch2.clear()
+            if val_f.len() == 0 {
+                scratch2.push_byte(48)
+            } else {
+                scratch2.push_byte(48)
+                scratch2.push_byte(120)
+                for i in 0..val_f.len() {
+                    scratch2.push_byte(val_f[i])
+                }
+            }
+            if !canon_number(scratch2.view_of(), mut scratch) {
+                return refuse(mut ctx,
+                    "error: malformed bytes value (closed)")
+            }
+        } else if !decode_hex_into(val_f, mut scratch) {
+            return refuse(mut ctx,
+                "error: bad value hex in snapshot stream (closed)")
+        }
+    } else if kind == K_NUMBER {
+        if val_f.len() == 0 || val_f.len() % 2 != 0
+            || val_f.len() / 2 > MAX_NUMBER_TEXT {
+            return refuse(mut ctx,
+                "error: number value too large or bad hex (closed)")
+        }
+        scratch2.clear()
+        if !decode_hex_into(val_f, mut scratch2) {
+            return refuse(mut ctx,
+                "error: bad value hex in snapshot stream (closed)")
+        }
+        if !canon_number(scratch2.view_of(), mut scratch) {
+            return refuse(mut ctx,
+                "error: malformed number in snapshot stream (closed)")
+        }
+    } else if kind == K_BOOL {
+        if eq_ascii(val_f, "31") {
+            scratch.push_byte(49)
+        } else if eq_ascii(val_f, "30") {
+            scratch.push_byte(48)
+        } else {
+            return refuse(mut ctx,
+                "error: bool value must be hex 31 or 30 (closed)")
+        }
+    } else {
+        if !eq_ascii(val_f, "-") {
+            return refuse(mut ctx,
+                "error: null/default value field must be - (closed)")
+        }
+    }
+    set_u32be(mut scratch, 15, scratch.len() - 19)
+    state.records += 1
+    sorter_add(mut sorter, mut ctx, scratch.view_of())
+}
+
+fn ingest(mut ctx: Ctx, path: str, is_new: bool,
+          mut sorter: Sorter) -> bool needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    let off: u64 = 0
+    let file_pos: u64 = 0
+    let eof = false
+    let scratch = std.bytes.Bytes.new()
+    let scratch2 = std.bytes.Bytes.new()
+    let state = StreamState { header: false, receipt: false,
+                              records: 0, parser: "" }
+    let hash = std.crypto.Sha256.new()
+    while true {
+        let nl: u64 = 0
+        let has_nl = false
+        let v = buf.view_of()
+        let i = off
+        while i < v.len() {
+            if v[i] == 10 { nl = i; has_nl = true; break }
+            i += 1
+        }
+        if has_nl {
+            let line = buf.view_of()[off..nl]
+            let cap = if line.len() > 0 && line[0] == 33 {
+                8388608
+            } else { MAX_LINE }
+            if nl - off > cap {
+                return refuse(mut ctx,
+                    "error: snapshot line too long (closed; value/schema cap exceeded)")
+            }
+            let digest = ""
+            if state.receipt {
+                // data after receipt: refuse in process line;
+                // never update a finished hash
+            } else if starts_with_lit(line, "!receipt\t") {
+                digest = name_str(hex_of(hash.finish()))
+            } else {
+                hash.update(line)
+                hash.update(std.bytes.of_str("\n"))
+            }
+            if !process_stream_line(mut ctx, is_new, line,
+                                    mut sorter, mut scratch,
+                                    mut scratch2, mut state,
+                                    digest) {
+                return false
+            }
+            off = nl + 1
+            if off > 131072 {
+                buf.consume(off)
+                off = 0
+            }
+            continue
+        }
+        if eof {
+            if off < buf.len() {
+                return receipt_refuse(mut ctx,
+                    "truncated final line (no newline)")
+            }
+            break
+        }
+        if buf.len() - off > 8388608 {
+            return refuse(mut ctx,
+                "error: snapshot line too long (closed; value/schema cap exceeded)")
+        }
+        if off > 0 {
+            buf.consume(off)
+            off = 0
+        }
+        let fd = try { std.sys.Fs.open(path,
+                                       std.sys.OpenHow.Read)? }
+                 catch { std.sys.IoError { .. } => {
+                     let msg = "error: cannot read "
+                     msg.push(path.clone())
+                     return refuse(mut ctx, msg)
+                 } }
+        let read_err = false
+        let n = try { std.sys.Fs.read_at(fd, file_pos, INPUT_CHUNK,
+                                          mut buf)? }
+                catch { std.sys.IoError { .. } => {
+                    read_err = true
+                    0
+                } }
+        let _c = try { std.sys.Fs.close(move fd)?; true }
+                 catch { std.sys.IoError { .. } => false }
+        if read_err {
+            let msg = "error: cannot read "
+            msg.push(path.clone())
+            return refuse(mut ctx, msg)
+        }
+        if n == 0 { eof = true } else { file_pos += n }
+    }
+    if !state.header {
+        return refuse(mut ctx,
+            "error: not a v3 snapshot stream (closed; re-produce inputs with mask --snapshot; v2/--values streams are not accepted)")
+    }
+    if !state.receipt {
+        return receipt_refuse(mut ctx,
+            "missing completion receipt (truncated stream)")
+    }
+    if is_new { ctx.parser_new = state.parser.clone() }
+    else { ctx.parser_old = state.parser.clone() }
+    sorter_flush(mut sorter, mut ctx)
+}
+
+// Resolve effective keys (config override, else schema PK)
+// and validate config/FK pairing after both schemas are known.
+fn resolve_keys(mut ctx: Ctx) -> bool {
+    for ti in 0..ctx.tables.len() {
+        let schema_any = ctx.tables[ti].schema_old
+            || ctx.tables[ti].schema_new
+        if ctx.tables[ti].config_key && !schema_any {
+            return refuse_table(mut ctx,
+                "error: config key names a table in neither schema: ",
+                ti, " (closed; wrong config/stream pairing)")
+        }
+        if !schema_any { continue }
+        let eff: Vec<Vec<u8>> = []
+        if ctx.tables[ti].config_key {
+            for k in 0..ctx.tables[ti].key_names.len() {
+                eff.push(ctx.tables[ti].key_names[k].clone())
+            }
+        } else {
+            let pk = if ctx.tables[ti].schema_old {
+                ctx.tables[ti].pk_old.clone()
+            } else { ctx.tables[ti].pk_new.clone() }
+            if pk.len() == 0 {
+                return refuse_table(mut ctx,
+                    "error: table has no primary key and no config key: ",
+                    ti, " (closed; declare key in --config)")
+            }
+            for k in 0..pk.len() { eff.push(pk[k].clone()) }
+        }
+        for k in 0..eff.len() {
+            let (foundc, cid) = find_col_id(ctx, ti, eff[k])
+            if !foundc {
+                return refuse_table(mut ctx,
+                    "error: key column not in schema of table ",
+                    ti, " (closed)")
+            }
+            if ctx.tables[ti].schema_old
+                && !ctx.cols[cid].schema_old {
+                return refuse_table(mut ctx,
+                    "error: key column missing from old schema of table ",
+                    ti, " (closed; declare an override key in --config)")
+            }
+            if ctx.tables[ti].schema_new
+                && !ctx.cols[cid].schema_new {
+                return refuse_table(mut ctx,
+                    "error: key column missing from new schema of table ",
+                    ti, " (closed; declare an override key in --config)")
+            }
+        }
+        ctx.tables[ti].eff_key = eff
+    }
+    for f in 0..ctx.fks.len() {
+        let ct = ctx.fks[f].child_table
+        let pt = ctx.fks[f].parent_table
+        if ctx.fks[f].from_config {
+            if !ctx.tables[ct].schema_old
+                && !ctx.tables[ct].schema_new {
+                return refuse_table(mut ctx,
+                    "error: config fk child table in neither schema: ",
+                    ct, " (closed; wrong config/stream pairing)")
+            }
+            if !ctx.tables[pt].schema_old
+                && !ctx.tables[pt].schema_new {
+                return refuse_table(mut ctx,
+                    "error: config fk parent table in neither schema: ",
+                    pt, " (closed; wrong config/stream pairing)")
+            }
+        }
+        if ctx.tables[ct].schema_old || ctx.tables[ct].schema_new {
+            let (foundc, cid) =
+                find_col_id(ctx, ct, ctx.fks[f].child_col)
+            if !foundc
+                || (ctx.tables[ct].schema_old
+                    && !ctx.cols[cid].schema_old)
+                || (ctx.tables[ct].schema_new
+                    && !ctx.cols[cid].schema_new) {
+                return refuse_table(mut ctx,
+                    "error: fk child column not in schema of table ",
+                    ct, " (closed)")
+            }
+        }
+        if ctx.tables[pt].schema_old || ctx.tables[pt].schema_new {
+            let (foundc, cid) =
+                find_col_id(ctx, pt, ctx.fks[f].parent_col)
+            if !foundc
+                || (ctx.tables[pt].schema_old
+                    && !ctx.cols[cid].schema_old)
+                || (ctx.tables[pt].schema_new
+                    && !ctx.cols[cid].schema_new) {
+                return refuse_table(mut ctx,
+                    "error: fk parent column not in schema of table ",
+                    pt, " (closed)")
+            }
+        }
+    }
+    true
+}
+
+// ---------- row assembly + FK extraction ----------
+// Entries blob (per row, sorted by column id):
+//   col u32be, kind u8, value_len u32be, canonical value bytes
+// Row record payload:
+//   table u16be, key_len u32be, key encoding, entries blob
+// Key encoding per key column, in declared order:
+//   kind u8, value_len u32be, canonical value bytes
+
+// Find a column entry. Returns (found, kind, value_off, value_len)
+// with offsets into entries; the canonical encoding (kind+len+
+// value) starts at value_off-5.
+fn find_entry(entries: [u8], cid: u64) -> (bool, u64, u64, u64) {
+    let off: u64 = 0
+    while off + 9 <= entries.len() {
+        let c = read_u32be(entries, off)
+        let kind = entries[off + 4].to_u64()
+        let vlen = read_u32be(entries, off + 5)
+        if off + 9 + vlen > entries.len() { return (false, 0, 0, 0) }
+        if c == cid { return (true, kind, off + 9, vlen) }
+        if c > cid { return (false, 0, 0, 0) }
+        off += 9 + vlen
+    }
+    (false, 0, 0, 0)
+}
+
+fn find_col_id(ctx: Ctx, ti: u64, name: [u8]) -> (bool, u64) {
+    for k in 0..ctx.tables[ti].col_ids.len() {
+        let c = ctx.tables[ti].col_ids[k]
+        if bytes_eq(ctx.cols[c].name, name) { return (true, c) }
+    }
+    (false, 0)
+}
+
+fn col_seen(ctx: Ctx, cid: u64, is_new: bool) -> bool {
+    if is_new { ctx.cols[cid].seen_new } else { ctx.cols[cid].seen_old }
+}
+fn table_seen(ctx: Ctx, ti: u64, is_new: bool) -> bool {
+    if is_new { ctx.tables[ti].seen_new }
+    else { ctx.tables[ti].seen_old }
+}
+
+fn finalize_row(mut ctx: Ctx, is_new: bool, ti: u64,
+                entries: [u8], entry_count: u64,
+                expected: Vec<Vec<u64>>, key_ids: Vec<Vec<u64>>,
+                fk_child_cid: Vec<u64>, fk_parent_cid: Vec<u64>,
+                mut row_sorter: Sorter,
+                mut child_writers: Vec<Writer>,
+                mut parent_writers: Vec<Writer>,
+                mut scratch: std.bytes.Bytes) -> bool
+        needs { std.sys.Fs } {
+    // The row's column set must equal the snapshot's observed
+    // column set for the table: a partial row is ambiguous
+    // (missing vs default), so it refuses.
+    if entry_count != expected[ti].len() {
+        return refuse_table(mut ctx,
+            "error: row with missing column in table ", ti,
+            " (closed; every row must carry the table's full column set)")
+    }
+    let off: u64 = 0
+    let idx: u64 = 0
+    while off + 9 <= entries.len() {
+        let c = read_u32be(entries, off)
+        let vlen = read_u32be(entries, off + 5)
+        if idx >= expected[ti].len() || c != expected[ti][idx] {
+            return refuse_table(mut ctx,
+                "error: row with missing column in table ", ti,
+                " (closed; every row must carry the table's full column set)")
+        }
+        idx += 1
+        off += 9 + vlen
+    }
+    if off != entries.len() || idx != expected[ti].len() {
+        return refuse(mut ctx, "error: corrupt row record (closed)")
+    }
+    // build the row record with its canonical key
+    scratch.clear()
+    push_u16be(mut scratch, ti)
+    push_u32be(mut scratch, 0)   // key_len placeholder at 2..6
+    for k in 0..key_ids[ti].len() {
+        let (found, kind, voff, vlen) =
+            find_entry(entries, key_ids[ti][k])
+        if !found {
+            return refuse_table(mut ctx,
+                "error: missing key column in table ", ti, " (closed)")
+        }
+        if kind == K_NULL || kind == K_DEFAULT {
+            return refuse_table(mut ctx,
+                "error: null/default key value in table ", ti,
+                " (closed; key identity would be ambiguous)")
+        }
+        scratch.push_byte(kind.to_u8())
+        push_u32be(mut scratch, vlen)
+        scratch.push_bytes(entries[voff..voff + vlen])
+    }
+    set_u32be(mut scratch, 2, scratch.len() - 6)
+    scratch.push_bytes(entries)
+    if !sorter_add(mut row_sorter, mut ctx, scratch.view_of()) {
+        return false
+    }
+    if is_new { ctx.tables[ti].rows_new += 1 }
+    else { ctx.tables[ti].rows_old += 1 }
+    // FK value extraction (canonical encoding, no values output)
+    for f in 0..ctx.fks.len() {
+        if ctx.fks[f].child_table == ti {
+            let (found, kind, voff, vlen) =
+                find_entry(entries, fk_child_cid[f])
+            if !found {
+                return refuse(mut ctx,
+                    "error: missing fk child column (closed)")
+            }
+            if kind == K_DEFAULT {
+                return refuse(mut ctx,
+                    "error: default fk child value (closed; relationship would be ambiguous)")
+            }
+            if kind != K_NULL {
+                let hdr = std.bytes.Bytes.new()
+                push_u32be(mut hdr, 5 + vlen)
+                writer_write(mut child_writers[f], hdr.view_of())
+                writer_write(mut child_writers[f],
+                             entries[voff - 5..voff + vlen])
+                if child_writers[f].failed {
+                    return refuse(mut ctx,
+                        "error: cannot write spill file (closed)")
+                }
+                if is_new { ctx.fks[f].nonnull_new += 1 }
+                else { ctx.fks[f].nonnull_old += 1 }
+            }
+        }
+        if ctx.fks[f].parent_table == ti {
+            let (found, kind, voff, vlen) =
+                find_entry(entries, fk_parent_cid[f])
+            if !found {
+                return refuse(mut ctx,
+                    "error: missing fk parent column (closed)")
+            }
+            if kind == K_DEFAULT {
+                return refuse(mut ctx,
+                    "error: default fk parent value (closed; relationship would be ambiguous)")
+            }
+            if kind != K_NULL {
+                let hdr = std.bytes.Bytes.new()
+                push_u32be(mut hdr, 5 + vlen)
+                writer_write(mut parent_writers[f], hdr.view_of())
+                writer_write(mut parent_writers[f],
+                             entries[voff - 5..voff + vlen])
+                if parent_writers[f].failed {
+                    return refuse(mut ctx,
+                        "error: cannot write spill file (closed)")
+                }
+            }
+        }
+    }
+    true
+}
+
+// External-sort one len-prefixed spill file; runs land in `runs`.
+fn sort_spill_file(mut ctx: Ctx, path: str, mut runs: Vec<str>)
+        -> bool needs { std.sys.Fs } {
+    let sorter = sorter_new(ctx.chunk_rows)
+    let r = reader_new(path.clone())
+    while true {
+        if !reader_advance(mut r) {
+            return refuse(mut ctx,
+                "error: cannot read spill file (closed)")
+        }
+        if !r.has { break }
+        if !sorter_add(mut sorter, mut ctx,
+                       r.buf.view_of()[r.cur_off..r.cur_off + r.cur_len]) {
+            return false
+        }
+    }
+    if !sorter_flush(mut sorter, mut ctx) { return false }
+    runs.clear()
+    for i in 0..sorter.runs.len() { runs.push(sorter.runs[i].clone()) }
+    true
+}
+
+// Orphan count: child rows (duplicates counted each) whose
+// canonical FK value is absent from the parent value set.
+fn count_orphans(mut ctx: Ctx, child_path: str, parent_path: str)
+        -> (bool, u64) needs { std.sys.Fs } {
+    let child_runs: Vec<str> = []
+    let parent_runs: Vec<str> = []
+    if !sort_spill_file(mut ctx, child_path.clone(), mut child_runs) {
+        return (false, 0)
+    }
+    if !sort_spill_file(mut ctx, parent_path.clone(),
+                        mut parent_runs) {
+        return (false, 0)
+    }
+    ctx_remove(mut ctx, child_path.clone())
+    ctx_remove(mut ctx, parent_path.clone())
+    if !reduce_runs(mut ctx, mut child_runs) { return (false, 0) }
+    if !reduce_runs(mut ctx, mut parent_runs) { return (false, 0) }
+    let cm = Merge { readers: [], heap: [] }
+    let pm = Merge { readers: [], heap: [] }
+    if !merge_open(mut cm, child_runs)
+        || !merge_open(mut pm, parent_runs) {
+        refuse(mut ctx, "error: cannot read spill file (closed)")
+        return (false, 0)
+    }
+    let orphans: u64 = 0
+    while true {
+        let (chas, cidx) = merge_peek(cm)
+        if !chas { break }
+        let (phas, pidx) = merge_peek(pm)
+        if !phas {
+            orphans += 1
+            if !merge_advance_root(mut cm) {
+                refuse(mut ctx, "error: cannot read spill file (closed)")
+                return (false, 0)
+            }
+            continue
+        }
+        let cr = cm.readers[cidx]
+        let pr = pm.readers[pidx]
+        let c = cmp_bytes(
+            cr.buf.view_of()[cr.cur_off..cr.cur_off + cr.cur_len],
+            pr.buf.view_of()[pr.cur_off..pr.cur_off + pr.cur_len])
+        if c < 0 {
+            orphans += 1
+            if !merge_advance_root(mut cm) {
+                refuse(mut ctx, "error: cannot read spill file (closed)")
+                return (false, 0)
+            }
+        } else if c == 0 {
+            if !merge_advance_root(mut cm) {
+                refuse(mut ctx, "error: cannot read spill file (closed)")
+                return (false, 0)
+            }
+        } else {
+            if !merge_advance_root(mut pm) {
+                refuse(mut ctx, "error: cannot read spill file (closed)")
+                return (false, 0)
+            }
+        }
+    }
+    for i in 0..child_runs.len() {
+        ctx_remove(mut ctx, child_runs[i].clone())
+    }
+    for i in 0..parent_runs.len() {
+        ctx_remove(mut ctx, parent_runs[i].clone())
+    }
+    (true, orphans)
+}
+
+// Ingest + assemble one snapshot; sorted row runs land in row_runs.
+fn assemble_snapshot(mut ctx: Ctx, is_new: bool,
+                     mut row_runs: Vec<str>,
+                     mut value_sorter: Sorter) -> bool
+        needs { std.sys.Fs } {
+    // expected column set + key column ids per table (this snapshot)
+    let expected: Vec<Vec<u64>> = []
+    let key_ids: Vec<Vec<u64>> = []
+    for ti in 0..ctx.tables.len() {
+        let exp: Vec<u64> = []
+        for k in 0..ctx.tables[ti].col_ids.len() {
+            let c = ctx.tables[ti].col_ids[k]
+            if col_seen(ctx, c, is_new) { exp.push(c) }
+        }
+        exp.sort()
+        expected.push(exp)
+        let kids: Vec<u64> = []
+        if table_schema(ctx, ti, is_new) {
+            for k in 0..ctx.tables[ti].eff_key.len() {
+                let (found, cid) = find_col_id(
+                    ctx, ti, ctx.tables[ti].eff_key[k])
+                if !found {
+                    return refuse_table(mut ctx,
+                        "error: missing key column in table ",
+                        ti, " (closed)")
+                }
+                kids.push(cid)
+            }
+        }
+        key_ids.push(kids)
+    }
+    // FK column ids; a present table must carry its FK column
+    let fk_child_cid: Vec<u64> = []
+    let fk_parent_cid: Vec<u64> = []
+    for f in 0..ctx.fks.len() {
+        let ct = ctx.fks[f].child_table
+        let pt = ctx.fks[f].parent_table
+        let ccid: u64 = 0
+        let pcid: u64 = 0
+        if table_schema(ctx, ct, is_new) {
+            let (found, cid) = find_col_id(ctx, ct,
+                                           ctx.fks[f].child_col)
+            if !found {
+                return refuse_table(mut ctx,
+                    "error: missing fk child column in table ", ct,
+                    " (closed)")
+            }
+            ccid = cid
+        }
+        if table_schema(ctx, pt, is_new) {
+            let (found, cid) = find_col_id(ctx, pt,
+                                           ctx.fks[f].parent_col)
+            if !found {
+                return refuse_table(mut ctx,
+                    "error: missing fk parent column in table ", pt,
+                    " (closed)")
+            }
+            pcid = cid
+        }
+        fk_child_cid.push(ccid)
+        fk_parent_cid.push(pcid)
+    }
+    // FK spill writers
+    let child_writers: Vec<Writer> = []
+    let parent_writers: Vec<Writer> = []
+    for _f in 0..ctx.fks.len() {
+        let cp = unique_path(mut ctx)
+        let pp = unique_path(mut ctx)
+        if !create_exclusive(cp.clone())
+            || !create_exclusive(pp.clone()) {
+            return refuse(mut ctx,
+                "error: cannot create spill file (closed)")
+        }
+        child_writers.push(Writer { path: cp,
+                                    buf: std.bytes.Bytes.new(),
+                                    failed: false, total: 0 })
+        parent_writers.push(Writer { path: pp,
+                                     buf: std.bytes.Bytes.new(),
+                                     failed: false, total: 0 })
+    }
+    // merge value records in (table, row, col) order, assemble rows
+    if !reduce_runs(mut ctx, mut value_sorter.runs) { return false }
+    let m = Merge { readers: [], heap: [] }
+    if !merge_open(mut m, value_sorter.runs) {
+        return refuse(mut ctx, "error: cannot read spill file (closed)")
+    }
+    let row_sorter = sorter_new(ctx.chunk_rows)
+    let entries = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    let has_cur = false
+    let cur_table: u64 = 0
+    let cur_row: u64 = 0
+    let entry_count: u64 = 0
+    let prev_cid: u64 = 0
+    let has_prev_cid = false
+    while true {
+        let (has, idx) = merge_peek(m)
+        if !has { break }
+        let r = m.readers[idx]
+        let rec = r.buf.view_of()[r.cur_off..r.cur_off + r.cur_len]
+        if rec.len() < 19 {
+            return refuse(mut ctx, "error: corrupt spill record (closed)")
+        }
+        let ti = read_u16be(rec, 0)
+        let row = read_u64be(rec, 2)
+        let cid = read_u32be(rec, 10)
+        let kind = rec[14].to_u64()
+        let vlen = read_u32be(rec, 15)
+        if rec.len() != 19 + vlen || ti >= ctx.tables.len()
+            || cid >= ctx.cols.len() || ctx.cols[cid].table != ti {
+            return refuse(mut ctx, "error: corrupt spill record (closed)")
+        }
+        if has_cur && (ti != cur_table || row != cur_row) {
+            if !finalize_row(mut ctx, is_new, cur_table,
+                             entries.view_of(), entry_count,
+                             expected, key_ids,
+                             fk_child_cid, fk_parent_cid,
+                             mut row_sorter, mut child_writers,
+                             mut parent_writers, mut scratch) {
+                return false
+            }
+            entries.clear()
+            entry_count = 0
+            has_prev_cid = false
+        }
+        if !has_cur || ti != cur_table || row != cur_row {
+            cur_table = ti
+            cur_row = row
+            has_cur = true
+        }
+        if has_prev_cid && cid == prev_cid {
+            let msg = "error: duplicate column "
+            msg.push(name_str(ctx.cols[cid].name))
+            msg.push(" in a row of table ")
+            msg.push(table_label(ctx, ti))
+            msg.push(" (closed)")
+            return refuse(mut ctx, msg)
+        }
+        prev_cid = cid
+        has_prev_cid = true
+        push_u32be(mut entries, cid)
+        entries.push_byte(kind.to_u8())
+        push_u32be(mut entries, vlen)
+        entries.push_bytes(rec[19..19 + vlen])
+        entry_count += 1
+        if entries.len() > MAX_RECORD {
+            return refuse_table(mut ctx,
+                "error: row too large in table ", ti,
+                " (closed; row cap exceeded)")
+        }
+        if !merge_advance_root(mut m) {
+            return refuse(mut ctx,
+                "error: cannot read spill file (closed)")
+        }
+    }
+    if has_cur {
+        if !finalize_row(mut ctx, is_new, cur_table,
+                         entries.view_of(), entry_count,
+                         expected, key_ids,
+                         fk_child_cid, fk_parent_cid,
+                         mut row_sorter, mut child_writers,
+                         mut parent_writers, mut scratch) {
+            return false
+        }
+    }
+    for f in 0..ctx.fks.len() {
+        writer_flush(mut child_writers[f])
+        writer_flush(mut parent_writers[f])
+        if child_writers[f].failed || parent_writers[f].failed {
+            return refuse(mut ctx,
+                "error: cannot write spill file (closed)")
+        }
+        ctx.disk_live += child_writers[f].total
+            + parent_writers[f].total
+    }
+    if !disk_checkpoint(mut ctx) { return false }
+    // receipt row counts must match assembled rows exactly
+    for ti in 0..ctx.tables.len() {
+        if table_schema(ctx, ti, is_new) {
+            let rows = if is_new { ctx.tables[ti].rows_new }
+                       else { ctx.tables[ti].rows_old }
+            let want = if is_new {
+                ctx.tables[ti].receipt_rows_new
+            } else { ctx.tables[ti].receipt_rows_old }
+            if rows != want {
+                return receipt_refuse(mut ctx,
+                    "per-table row count mismatch")
+            }
+        }
+    }
+    if !sorter_flush(mut row_sorter, mut ctx) { return false }
+    row_runs.clear()
+    for i in 0..row_sorter.runs.len() {
+        row_runs.push(row_sorter.runs[i].clone())
+    }
+    for i in 0..value_sorter.runs.len() {
+        ctx_remove(mut ctx, value_sorter.runs[i].clone())
+    }
+    // FK orphans for this snapshot
+    for f in 0..ctx.fks.len() {
+        let (ok, orphans) = count_orphans(
+            mut ctx, child_writers[f].path.clone(),
+            parent_writers[f].path.clone())
+        if !ok { return false }
+        if is_new { ctx.fks[f].orphans_new = orphans }
+        else { ctx.fks[f].orphans_old = orphans }
+    }
+    true
+}
+
+// ---------- merge-compare sorted row streams ----------
+
+fn cmp_key(a: [u8], b: [u8]) -> i64 {
+    let ta = read_u16be(a, 0)
+    let tb = read_u16be(b, 0)
+    if ta != tb { return if ta < tb { -1 } else { 1 } }
+    let la = read_u32be(a, 2)
+    let lb = read_u32be(b, 2)
+    if la != lb { return if la < lb { -1 } else { 1 } }
+    cmp_bytes(a[6..6 + la], b[6..6 + lb])
+}
+
+// Load the merge's next row into cur; duplicate key refuses.
+// Returns (ok, has_row, has_prev).
+fn load_next(mut ctx: Ctx, mut m: Merge, mut cur: std.bytes.Bytes,
+             mut prev_key: std.bytes.Bytes, has_prev_in: bool)
+        -> (bool, bool, bool) needs { std.sys.Fs } {
+    let (peek_has, idx) = merge_peek(m)
+    if !peek_has {
+        return (true, false, has_prev_in)
+    }
+    let r = m.readers[idx]
+    let rec = r.buf.view_of()[r.cur_off..r.cur_off + r.cur_len]
+    if rec.len() < 6 {
+        refuse(mut ctx, "error: corrupt spill record (closed)")
+        return (false, false, has_prev_in)
+    }
+    let ti = read_u16be(rec, 0)
+    let klen = read_u32be(rec, 2)
+    if ti >= ctx.tables.len() || 6 + klen > rec.len() {
+        refuse(mut ctx, "error: corrupt spill record (closed)")
+        return (false, false, has_prev_in)
+    }
+    if has_prev_in && bytes_eq(prev_key.view_of(), rec[0..6 + klen]) {
+        refuse_table(mut ctx,
+            "error: duplicate key in table ", ti,
+            " (closed; key identity would be ambiguous)")
+        return (false, false, has_prev_in)
+    }
+    prev_key.clear()
+    prev_key.push_bytes(rec[0..6 + klen])
+    cur.clear()
+    cur.push_bytes(rec)
+    if !merge_advance_root(mut m) {
+        refuse(mut ctx, "error: cannot read spill file (closed)")
+        return (false, false, true)
+    }
+    (true, true, true)
+}
+
+// Compare matched rows over common columns; true if changed.
+// Columns present in only one snapshot are schema diff, counted
+// there, not as a per-row change.
+fn row_changed(mut ctx: Ctx, old_rec: [u8], new_rec: [u8]) -> bool {
+    let oo = 6 + read_u32be(old_rec, 2)
+    let no = 6 + read_u32be(new_rec, 2)
+    let changed = false
+    while oo + 9 <= old_rec.len() && no + 9 <= new_rec.len() {
+        let oc = read_u32be(old_rec, oo)
+        let nc = read_u32be(new_rec, no)
+        let ovlen = read_u32be(old_rec, oo + 5)
+        let nvlen = read_u32be(new_rec, no + 5)
+        if oc == nc {
+            let same = old_rec[oo + 4] == new_rec[no + 4]
+                && ovlen == nvlen
+                && bytes_eq(old_rec[oo + 9..oo + 9 + ovlen],
+                            new_rec[no + 9..no + 9 + nvlen])
+            if !same {
+                changed = true
+                if oc < ctx.cols.len() { ctx.cols[oc].changed += 1 }
+            }
+            oo += 9 + ovlen
+            no += 9 + nvlen
+        } else if oc < nc {
+            oo += 9 + ovlen
+        } else {
+            no += 9 + nvlen
+        }
+    }
+    changed
+}
+
+fn compare_rows(mut ctx: Ctx, mut old_runs: Vec<str>,
+                mut new_runs: Vec<str>) -> bool
+        needs { std.sys.Fs } {
+    if !reduce_runs(mut ctx, mut old_runs) { return false }
+    if !reduce_runs(mut ctx, mut new_runs) { return false }
+    let om = Merge { readers: [], heap: [] }
+    let nm = Merge { readers: [], heap: [] }
+    if !merge_open(mut om, old_runs) || !merge_open(mut nm, new_runs) {
+        return refuse(mut ctx, "error: cannot read spill file (closed)")
+    }
+    let cur_old = std.bytes.Bytes.new()
+    let cur_new = std.bytes.Bytes.new()
+    let prev_old = std.bytes.Bytes.new()
+    let prev_new = std.bytes.Bytes.new()
+    let has_old = false
+    let has_new = false
+    let has_prev_old = false
+    let has_prev_new = false
+    let (ok_has_old, nh_has_old, np_has_prev_old) = load_next(mut ctx, mut om, mut cur_old,
+                                          mut prev_old, has_prev_old)
+            if !ok_has_old { return false }
+            has_old = nh_has_old
+            has_prev_old = np_has_prev_old
+    let (ok_has_new, nh_has_new, np_has_prev_new) = load_next(mut ctx, mut nm, mut cur_new,
+                                          mut prev_new, has_prev_new)
+            if !ok_has_new { return false }
+            has_new = nh_has_new
+            has_prev_new = np_has_prev_new
+    while has_old || has_new {
+        if has_old && has_new
+            && cmp_key(cur_old.view_of(), cur_new.view_of()) == 0 {
+            let ti = read_u16be(cur_old.view_of(), 0)
+            if row_changed(mut ctx, cur_old.view_of(),
+                           cur_new.view_of()) {
+                ctx.tables[ti].changed += 1
+            } else {
+                ctx.tables[ti].unchanged += 1
+            }
+            let (ok_has_old, nh_has_old, np_has_prev_old) = load_next(mut ctx, mut om, mut cur_old,
+                                          mut prev_old, has_prev_old)
+            if !ok_has_old { return false }
+            has_old = nh_has_old
+            has_prev_old = np_has_prev_old
+            let (ok_has_new, nh_has_new, np_has_prev_new) = load_next(mut ctx, mut nm, mut cur_new,
+                                          mut prev_new, has_prev_new)
+            if !ok_has_new { return false }
+            has_new = nh_has_new
+            has_prev_new = np_has_prev_new
+        } else if has_old && (!has_new
+            || cmp_key(cur_old.view_of(), cur_new.view_of()) < 0) {
+            let ti = read_u16be(cur_old.view_of(), 0)
+            ctx.tables[ti].deleted += 1
+            let (ok_has_old, nh_has_old, np_has_prev_old) = load_next(mut ctx, mut om, mut cur_old,
+                                          mut prev_old, has_prev_old)
+            if !ok_has_old { return false }
+            has_old = nh_has_old
+            has_prev_old = np_has_prev_old
+        } else {
+            let ti = read_u16be(cur_new.view_of(), 0)
+            ctx.tables[ti].added += 1
+            let (ok_has_new, nh_has_new, np_has_prev_new) = load_next(mut ctx, mut nm, mut cur_new,
+                                          mut prev_new, has_prev_new)
+            if !ok_has_new { return false }
+            has_new = nh_has_new
+            has_prev_new = np_has_prev_new
+        }
+    }
+    for i in 0..old_runs.len() {
+        ctx_remove(mut ctx, old_runs[i].clone())
+    }
+    for i in 0..new_runs.len() {
+        ctx_remove(mut ctx, new_runs[i].clone())
+    }
+    true
+}
+
+// ---------- output (counts + schema names only, never values) ----------
+
+fn sorted_tables(ctx: Ctx) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0..ctx.tables.len() {
+        if ctx.tables[i].schema_old || ctx.tables[i].schema_new {
+            idx.push(i)
+        }
+    }
+    idx.sort_by(|a, b| {
+        let c1 = cmp_bytes(ctx.tables[a].db, ctx.tables[b].db)
+        let c = if c1 != 0 { c1 }
+                else { cmp_bytes(ctx.tables[a].name,
+                                 ctx.tables[b].name) }
+        if c < 0 { std.Ordering.Less }
+        else if c > 0 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    idx
+}
+
+fn sorted_cols(ctx: Ctx) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0..ctx.cols.len() { idx.push(i) }
+    idx.sort_by(|a, b| {
+        let ta = ctx.cols[a].table
+        let tb = ctx.cols[b].table
+        let c1 = cmp_bytes(ctx.tables[ta].db, ctx.tables[tb].db)
+        let c2 = if c1 != 0 { c1 }
+                 else { cmp_bytes(ctx.tables[ta].name,
+                                  ctx.tables[tb].name) }
+        let c = if c2 != 0 { c2 }
+                else { cmp_bytes(ctx.cols[a].name, ctx.cols[b].name) }
+        if c < 0 { std.Ordering.Less }
+        else if c > 0 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    idx
+}
+
+fn sorted_fks(ctx: Ctx) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0..ctx.fks.len() { idx.push(i) }
+    idx.sort_by(|a, b| {
+        let ca = ctx.fks[a].child_table
+        let cb = ctx.fks[b].child_table
+        let pa = ctx.fks[a].parent_table
+        let pb = ctx.fks[b].parent_table
+        let c = cmp_bytes(ctx.tables[ca].db, ctx.tables[cb].db)
+        if c == 0 {
+            c = cmp_bytes(ctx.tables[ca].name, ctx.tables[cb].name)
+        }
+        if c == 0 {
+            c = cmp_bytes(ctx.fks[a].child_col, ctx.fks[b].child_col)
+        }
+        if c == 0 {
+            c = cmp_bytes(ctx.tables[pa].db, ctx.tables[pb].db)
+        }
+        if c == 0 {
+            c = cmp_bytes(ctx.tables[pa].name, ctx.tables[pb].name)
+        }
+        if c == 0 {
+            c = cmp_bytes(ctx.fks[a].parent_col,
+                          ctx.fks[b].parent_col)
+        }
+        if c < 0 { std.Ordering.Less }
+        else if c > 0 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    idx
+}
+
+fn json_name(mut s: str, d: [u8]) {
+    s.push("\"")
+    if !valid_utf8(d) {
+        s.push("hex:")
+        let h = hex_of(d)
+        for i in 0..h.len() {
+            let one: Vec<u8> = [h[i]]
+            s.push((try std.text.from_utf8(one)).ok() ?? "")
+        }
+        s.push("\"")
+        return
+    }
+    let hexd = "0123456789abcdef"
+    for i in 0..d.len() {
+        let b = d[i]
+        if b == 34 {
+            s.push("\\\"")
+        } else if b == 92 {
+            s.push("\\\\")
+        } else if b < 32 {
+            s.push("\\u00")
+            let hi: Vec<u8> = [hexd.byte((b / 16).to_u64())]
+            let lo: Vec<u8> = [hexd.byte((b % 16).to_u64())]
+            s.push((try std.text.from_utf8(hi)).ok() ?? "")
+            s.push((try std.text.from_utf8(lo)).ok() ?? "")
+        } else {
+            let one: Vec<u8> = [b]
+            s.push((try std.text.from_utf8(one)).ok() ?? "")
+        }
+    }
+    s.push("\"")
+}
+
+fn pk_equal(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !bytes_eq(a[i], b[i]) { return false }
+    }
+    true
+}
+
+fn json_bool(mut s: str, key: str, v: bool, comma: bool) {
+    s.push("\"")
+    s.push(key.clone())
+    s.push("\":")
+    s.push(if v { "true" } else { "false" })
+    if comma { s.push(",") }
+}
+
+fn json_name_list(mut s: str, names: Vec<Vec<u8>>) {
+    s.push("[")
+    for i in 0..names.len() {
+        if i > 0 { s.push(",") }
+        json_name(mut s, names[i])
+    }
+    s.push("]")
+}
+
+fn json_u64(mut s: str, key: str, v: u64, comma: bool) {
+    s.push("\"")
+    s.push(key.clone())
+    s.push("\":")
+    std.text.push_u64(mut s, v)
+    if comma { s.push(",") }
+}
+
+// Index descriptors diff as a multiset: reordering indexes
+// is not a change, adding a duplicate is. Returns the
+// descriptors in b beyond a's multiplicity, sorted.
+fn idx_diff_list(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let sa: Vec<str> = []
+    for i in 0..a.len() { sa.push(a[i].clone()) }
+    let sb: Vec<str> = []
+    for i in 0..b.len() { sb.push(b[i].clone()) }
+    sa.sort_by(|x, y| {
+        let c = cmp_bytes(std.bytes.of_str(x.clone()),
+                          std.bytes.of_str(y.clone()))
+        if c < 0 { std.Ordering.Less }
+        else if c > 0 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    sb.sort_by(|x, y| {
+        let c = cmp_bytes(std.bytes.of_str(x.clone()),
+                          std.bytes.of_str(y.clone()))
+        if c < 0 { std.Ordering.Less }
+        else if c > 0 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while j < sb.len() {
+        if i < sa.len() && sa[i] == sb[j] {
+            i += 1
+            j += 1
+        } else if i < sa.len() && cmp_bytes(
+                std.bytes.of_str(sa[i].clone()),
+                std.bytes.of_str(sb[j].clone())) < 0 {
+            i += 1
+        } else {
+            out.push(sb[j].clone())
+            j += 1
+        }
+    }
+    out
+}
+
+struct Totals {
+    added: u64, deleted: u64, changed: u64, unchanged: u64,
+    rows_old: u64, rows_new: u64,
+    orphans_old: u64, orphans_new: u64,
+    tables_added: u64, tables_removed: u64,
+    cols_added: u64, cols_removed: u64, cols_changed: u64,
+    keys_changed: u64, fks_added: u64, fks_removed: u64,
+    comp_added: u64, comp_removed: u64,
+    idx_added: u64, idx_removed: u64, identical: bool
+}
+
+fn compute_totals(ctx: Ctx) -> Totals {
+    let t = Totals { added: 0, deleted: 0, changed: 0, unchanged: 0,
+                     rows_old: 0, rows_new: 0, orphans_old: 0,
+                     orphans_new: 0, tables_added: 0,
+                     tables_removed: 0, cols_added: 0,
+                     cols_removed: 0, cols_changed: 0,
+                     keys_changed: 0, fks_added: 0,
+                     fks_removed: 0, comp_added: 0,
+                     comp_removed: 0, idx_added: 0,
+                     idx_removed: 0, identical: true }
+    for i in 0..ctx.tables.len() {
+        t.added += ctx.tables[i].added
+        t.deleted += ctx.tables[i].deleted
+        t.changed += ctx.tables[i].changed
+        t.unchanged += ctx.tables[i].unchanged
+        t.rows_old += ctx.tables[i].rows_old
+        t.rows_new += ctx.tables[i].rows_new
+        if ctx.tables[i].schema_new && !ctx.tables[i].schema_old {
+            t.tables_added += 1
+        }
+        if ctx.tables[i].schema_old && !ctx.tables[i].schema_new {
+            t.tables_removed += 1
+        }
+        if ctx.tables[i].schema_old && ctx.tables[i].schema_new
+            && !pk_equal(ctx.tables[i].pk_old,
+                         ctx.tables[i].pk_new) {
+            t.keys_changed += 1
+        }
+    }
+    for i in 0..ctx.cols.len() {
+        if ctx.cols[i].schema_new && !ctx.cols[i].schema_old {
+            t.cols_added += 1
+        }
+        if ctx.cols[i].schema_old && !ctx.cols[i].schema_new {
+            t.cols_removed += 1
+        }
+        if ctx.cols[i].schema_old && ctx.cols[i].schema_new
+            && ctx.cols[i].type_old != ctx.cols[i].type_new {
+            t.cols_changed += 1
+        }
+    }
+    for i in 0..ctx.fks.len() {
+        t.orphans_old += ctx.fks[i].orphans_old
+        t.orphans_new += ctx.fks[i].orphans_new
+        if ctx.fks[i].schema_new && !ctx.fks[i].schema_old {
+            t.fks_added += 1
+        }
+        if ctx.fks[i].schema_old && !ctx.fks[i].schema_new {
+            t.fks_removed += 1
+        }
+    }
+    for i in 0..ctx.comp_fks.len() {
+        if ctx.comp_fks[i].schema_new
+            && !ctx.comp_fks[i].schema_old {
+            t.comp_added += 1
+        }
+        if ctx.comp_fks[i].schema_old
+            && !ctx.comp_fks[i].schema_new {
+            t.comp_removed += 1
+        }
+    }
+    for i in 0..ctx.tables.len() {
+        t.idx_added += idx_diff_list(ctx.tables[i].idx_old,
+                                     ctx.tables[i].idx_new).len()
+        t.idx_removed += idx_diff_list(ctx.tables[i].idx_new,
+                                       ctx.tables[i].idx_old).len()
+    }
+    t.identical = t.added + t.deleted + t.changed == 0
+        && t.tables_added + t.tables_removed == 0
+        && t.cols_added + t.cols_removed + t.cols_changed == 0
+        && t.keys_changed == 0
+        && t.fks_added + t.fks_removed == 0
+        && t.comp_added + t.comp_removed == 0
+        && t.idx_added + t.idx_removed == 0
+    t
+}
+
+fn build_json(ctx: Ctx, tot: Totals) -> str {
+    let s = "{\"identical\":"
+    s.push(if tot.identical { "true" } else { "false" })
+    s.push(",\"stream_version\":3,\"inputs_complete\":true")
+    s.push(",\"receipt_verification\":\"stream_self_consistency_only\"")
+    s.push(",\"receipt_scope\":\"stream_sha256, records, tables and per-table rows verified against the stream body; input_sha256 format-checked only, not verified against the dump; receipt is not a signature or authenticity proof\"")
+    s.push(",\"parser_pin\":\"blood-mask/9\"")
+    s.push(",\"schema_scope\":\"modeled_only\"")
+    s.push(",\"schema_modeled\":[\"tables\",\"columns\",\"column_types\",\"enum_set_members\",\"auto_increment\",\"defaults\",\"primary_keys\",\"unique_and_other_indexes\",\"foreign_keys\"]")
+    s.push(",\"schema_unmodeled\":[\"check_constraints\",\"generated_columns\",\"column_comments\",\"on_update\",\"foreign_key_names_and_actions\",\"table_options\",\"partitioning\"]")
+    s.push(",\"keys_compared_by\":\"bytes\"")
+    s.push(",\"value_equality\":\"typed canonical; string and bytes exact bytes, no collation\"")
+    s.push(",\"parsers\":{\"old\":")
+    json_name(mut s, std.bytes.of_str(ctx.parser_old.clone()))
+    s.push(",\"new\":")
+    json_name(mut s, std.bytes.of_str(ctx.parser_new.clone()))
+    s.push("},\"totals\":{")
+    json_u64(mut s, "added", tot.added, true)
+    json_u64(mut s, "deleted", tot.deleted, true)
+    json_u64(mut s, "changed", tot.changed, true)
+    json_u64(mut s, "unchanged", tot.unchanged, true)
+    json_u64(mut s, "rows_old", tot.rows_old, true)
+    json_u64(mut s, "rows_new", tot.rows_new, true)
+    json_u64(mut s, "orphans_old", tot.orphans_old, true)
+    json_u64(mut s, "orphans_new", tot.orphans_new, false)
+    s.push("},\"tables\":[")
+    let tids = sorted_tables(ctx)
+    let cids = sorted_cols(ctx)
+    for k in 0..tids.len() {
+        let ti = tids[k]
+        if k > 0 { s.push(",") }
+        s.push("{\"db\":")
+        json_name(mut s, ctx.tables[ti].db)
+        s.push(",\"table\":")
+        json_name(mut s, ctx.tables[ti].name)
+        s.push(",")
+        json_u64(mut s, "added", ctx.tables[ti].added, true)
+        json_u64(mut s, "deleted", ctx.tables[ti].deleted, true)
+        json_u64(mut s, "changed", ctx.tables[ti].changed, true)
+        json_u64(mut s, "unchanged", ctx.tables[ti].unchanged, true)
+        json_u64(mut s, "rows_old", ctx.tables[ti].rows_old, true)
+        json_u64(mut s, "rows_new", ctx.tables[ti].rows_new, true)
+        json_bool(mut s, "present_old",
+                  ctx.tables[ti].schema_old, true)
+        json_bool(mut s, "present_new",
+                  ctx.tables[ti].schema_new, true)
+        s.push("\"key_columns\":")
+        json_name_list(mut s, ctx.tables[ti].eff_key)
+        s.push(",\"changed_columns\":[")
+        let first = true
+        for j in 0..cids.len() {
+            let cid = cids[j]
+            if ctx.cols[cid].table == ti && ctx.cols[cid].changed > 0 {
+                if !first { s.push(",") }
+                first = false
+                s.push("{\"column\":")
+                json_name(mut s, ctx.cols[cid].name)
+                s.push(",")
+                json_u64(mut s, "rows", ctx.cols[cid].changed, false)
+                s.push("}")
+            }
+        }
+        s.push("]}")
+    }
+    s.push("],\"schema\":{\"tables_added\":[")
+    let first = true
+    for k in 0..tids.len() {
+        let ti = tids[k]
+        if ctx.tables[ti].schema_new && !ctx.tables[ti].schema_old {
+            if !first { s.push(",") }
+            first = false
+            s.push("{\"db\":")
+            json_name(mut s, ctx.tables[ti].db)
+            s.push(",\"table\":")
+            json_name(mut s, ctx.tables[ti].name)
+            s.push("}")
+        }
+    }
+    s.push("],\"tables_removed\":[")
+    first = true
+    for k in 0..tids.len() {
+        let ti = tids[k]
+        if ctx.tables[ti].schema_old && !ctx.tables[ti].schema_new {
+            if !first { s.push(",") }
+            first = false
+            s.push("{\"db\":")
+            json_name(mut s, ctx.tables[ti].db)
+            s.push(",\"table\":")
+            json_name(mut s, ctx.tables[ti].name)
+            s.push("}")
+        }
+    }
+    s.push("],\"columns_added\":[")
+    first = true
+    for j in 0..cids.len() {
+        let cid = cids[j]
+        if ctx.cols[cid].schema_new && !ctx.cols[cid].schema_old {
+            if !first { s.push(",") }
+            first = false
+            let ti = ctx.cols[cid].table
+            s.push("{\"db\":")
+            json_name(mut s, ctx.tables[ti].db)
+            s.push(",\"table\":")
+            json_name(mut s, ctx.tables[ti].name)
+            s.push(",\"column\":")
+            json_name(mut s, ctx.cols[cid].name)
+            s.push("}")
+        }
+    }
+    s.push("],\"columns_removed\":[")
+    first = true
+    for j in 0..cids.len() {
+        let cid = cids[j]
+        if ctx.cols[cid].schema_old && !ctx.cols[cid].schema_new {
+            if !first { s.push(",") }
+            first = false
+            let ti = ctx.cols[cid].table
+            s.push("{\"db\":")
+            json_name(mut s, ctx.tables[ti].db)
+            s.push(",\"table\":")
+            json_name(mut s, ctx.tables[ti].name)
+            s.push(",\"column\":")
+            json_name(mut s, ctx.cols[cid].name)
+            s.push("}")
+        }
+    }
+    s.push("],\"columns_changed\":[")
+    first = true
+    for j in 0..cids.len() {
+        let cid = cids[j]
+        if ctx.cols[cid].schema_old && ctx.cols[cid].schema_new
+            && ctx.cols[cid].type_old != ctx.cols[cid].type_new {
+            if !first { s.push(",") }
+            first = false
+            let ti = ctx.cols[cid].table
+            s.push("{\"db\":")
+            json_name(mut s, ctx.tables[ti].db)
+            s.push(",\"table\":")
+            json_name(mut s, ctx.tables[ti].name)
+            s.push(",\"column\":")
+            json_name(mut s, ctx.cols[cid].name)
+            s.push(",\"old_type\":")
+            json_name(mut s,
+                      std.bytes.of_str(ctx.cols[cid].type_old.clone()))
+            s.push(",\"new_type\":")
+            json_name(mut s,
+                      std.bytes.of_str(ctx.cols[cid].type_new.clone()))
+            s.push("}")
+        }
+    }
+    s.push("],\"keys_changed\":[")
+    first = true
+    for k in 0..tids.len() {
+        let ti = tids[k]
+        if ctx.tables[ti].schema_old && ctx.tables[ti].schema_new
+            && !pk_equal(ctx.tables[ti].pk_old,
+                         ctx.tables[ti].pk_new) {
+            if !first { s.push(",") }
+            first = false
+            s.push("{\"db\":")
+            json_name(mut s, ctx.tables[ti].db)
+            s.push(",\"table\":")
+            json_name(mut s, ctx.tables[ti].name)
+            s.push(",\"old_key\":")
+            json_name_list(mut s, ctx.tables[ti].pk_old)
+            s.push(",\"new_key\":")
+            json_name_list(mut s, ctx.tables[ti].pk_new)
+            s.push("}")
+        }
+    }
+    let fids_all = sorted_fks(ctx)
+    for pass in 0..2 {
+        if pass == 0 {
+            s.push("],\"foreign_keys_added\":[")
+        } else {
+            s.push("],\"foreign_keys_removed\":[")
+        }
+        first = true
+        for k in 0..fids_all.len() {
+            let f = fids_all[k]
+            let hit = if pass == 0 {
+                ctx.fks[f].schema_new && !ctx.fks[f].schema_old
+            } else {
+                ctx.fks[f].schema_old && !ctx.fks[f].schema_new
+            }
+            if hit {
+                if !first { s.push(",") }
+                first = false
+                let ct = ctx.fks[f].child_table
+                let pt = ctx.fks[f].parent_table
+                s.push("{\"child\":{\"db\":")
+                json_name(mut s, ctx.tables[ct].db)
+                s.push(",\"table\":")
+                json_name(mut s, ctx.tables[ct].name)
+                s.push(",\"column\":")
+                json_name(mut s, ctx.fks[f].child_col)
+                s.push("},\"parent\":{\"db\":")
+                json_name(mut s, ctx.tables[pt].db)
+                s.push(",\"table\":")
+                json_name(mut s, ctx.tables[pt].name)
+                s.push(",\"column\":")
+                json_name(mut s, ctx.fks[f].parent_col)
+                s.push("}}")
+            }
+        }
+    }
+    for pass in 0..2 {
+        if pass == 0 {
+            s.push("],\"composite_foreign_keys_added\":[")
+        } else {
+            s.push("],\"composite_foreign_keys_removed\":[")
+        }
+        first = true
+        for f in 0..ctx.comp_fks.len() {
+            let hit = if pass == 0 {
+                ctx.comp_fks[f].schema_new
+                    && !ctx.comp_fks[f].schema_old
+            } else {
+                ctx.comp_fks[f].schema_old
+                    && !ctx.comp_fks[f].schema_new
+            }
+            if hit {
+                if !first { s.push(",") }
+                first = false
+                let ct = ctx.comp_fks[f].child_table
+                let pt = ctx.comp_fks[f].parent_table
+                s.push("{\"child\":{\"db\":")
+                json_name(mut s, ctx.tables[ct].db)
+                s.push(",\"table\":")
+                json_name(mut s, ctx.tables[ct].name)
+                s.push(",\"columns\":")
+                json_name_list(mut s, ctx.comp_fks[f].child_cols)
+                s.push("},\"parent\":{\"db\":")
+                json_name(mut s, ctx.tables[pt].db)
+                s.push(",\"table\":")
+                json_name(mut s, ctx.tables[pt].name)
+                s.push(",\"columns\":")
+                json_name_list(mut s, ctx.comp_fks[f].parent_cols)
+                s.push("}}")
+            }
+        }
+    }
+    for pass in 0..2 {
+        if pass == 0 {
+            s.push("],\"indexes_added\":[")
+        } else {
+            s.push("],\"indexes_removed\":[")
+        }
+        first = true
+        for k in 0..tids.len() {
+            let ti = tids[k]
+            let diff = if pass == 0 {
+                idx_diff_list(ctx.tables[ti].idx_old,
+                              ctx.tables[ti].idx_new)
+            } else {
+                idx_diff_list(ctx.tables[ti].idx_new,
+                              ctx.tables[ti].idx_old)
+            }
+            for j in 0..diff.len() {
+                if !first { s.push(",") }
+                first = false
+                s.push("{\"db\":")
+                json_name(mut s, ctx.tables[ti].db)
+                s.push(",\"table\":")
+                json_name(mut s, ctx.tables[ti].name)
+                s.push(",\"index\":")
+                json_name(mut s,
+                          std.bytes.of_str(diff[j].clone()))
+                s.push("}")
+            }
+        }
+    }
+    s.push("]},\"foreign_keys\":[")
+    let fids = sorted_fks(ctx)
+    for k in 0..fids.len() {
+        let f = fids[k]
+        if k > 0 { s.push(",") }
+        let ct = ctx.fks[f].child_table
+        let pt = ctx.fks[f].parent_table
+        s.push("{\"child\":{\"db\":")
+        json_name(mut s, ctx.tables[ct].db)
+        s.push(",\"table\":")
+        json_name(mut s, ctx.tables[ct].name)
+        s.push(",\"column\":")
+        json_name(mut s, ctx.fks[f].child_col)
+        s.push("},\"parent\":{\"db\":")
+        json_name(mut s, ctx.tables[pt].db)
+        s.push(",\"table\":")
+        json_name(mut s, ctx.tables[pt].name)
+        s.push(",\"column\":")
+        json_name(mut s, ctx.fks[f].parent_col)
+        s.push("},")
+        json_u64(mut s, "orphans_old", ctx.fks[f].orphans_old, true)
+        json_u64(mut s, "orphans_new", ctx.fks[f].orphans_new, true)
+        json_u64(mut s, "child_nonnull_old",
+                 ctx.fks[f].nonnull_old, true)
+        json_u64(mut s, "child_nonnull_new",
+                 ctx.fks[f].nonnull_new, true)
+        json_bool(mut s, "present_old", ctx.fks[f].schema_old,
+                  true)
+        json_bool(mut s, "present_new", ctx.fks[f].schema_new,
+                  false)
+        s.push("}")
+    }
+    s.push("]}\n")
+    s
+}
+
+fn csv_field(mut s: str, d: [u8]) {
+    if !valid_utf8(d) {
+        s.push("hex:")
+        let h = hex_of(d)
+        for i in 0..h.len() {
+            let one: Vec<u8> = [h[i]]
+            s.push((try std.text.from_utf8(one)).ok() ?? "")
+        }
+        return
+    }
+    let need_quote = false
+    for i in 0..d.len() {
+        if d[i] == 44 || d[i] == 34 || d[i] == 10 || d[i] == 13 {
+            need_quote = true
+        }
+    }
+    if need_quote { s.push("\"") }
+    for i in 0..d.len() {
+        if d[i] == 34 { s.push("\"\"") }
+        else {
+            let one: Vec<u8> = [d[i]]
+            s.push((try std.text.from_utf8(one)).ok() ?? "")
+        }
+    }
+    if need_quote { s.push("\"") }
+}
+
+fn csv_row(mut s: str, section: str, db: [u8], table: [u8],
+           col: [u8], pdb: [u8], ptable: [u8], pcol: [u8],
+           metric: str, value: u64) {
+    s.push(section.clone())
+    s.push(",")
+    csv_field(mut s, db)
+    s.push(",")
+    csv_field(mut s, table)
+    s.push(",")
+    csv_field(mut s, col)
+    s.push(",")
+    csv_field(mut s, pdb)
+    s.push(",")
+    csv_field(mut s, ptable)
+    s.push(",")
+    csv_field(mut s, pcol)
+    s.push(",")
+    s.push(metric.clone())
+    s.push(",")
+    std.text.push_u64(mut s, value)
+    s.push("\n")
+}
+
+fn build_csv(ctx: Ctx, tot: Totals) -> str {
+    let s = "section,db,table,column,parent_db,parent_table,parent_column,metric,value\n"
+    let empty: Vec<u8> = []
+    csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
+            "identical", if tot.identical { 1 } else { 0 })
+    csv_row(mut s, "meta", empty, empty, empty, empty, empty, empty,
+            "inputs_complete", 1)
+    csv_row(mut s, "meta", empty, empty, empty, empty, empty, empty,
+            "keys_compared_by_bytes", 1)
+    csv_row(mut s, "meta", empty, empty, empty, empty, empty, empty,
+            "stream_version", 3)
+    csv_row(mut s, "meta", empty, empty, empty, empty, empty, empty,
+            "receipt_self_consistency_only", 1)
+    csv_row(mut s, "meta", empty, empty, empty, empty, empty, empty,
+            "parser_pinned_blood_mask_9", 1)
+    csv_row(mut s, "meta", empty, empty, empty, empty, empty, empty,
+            "schema_modeled_only", 1)
+    csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
+            "added", tot.added)
+    csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
+            "deleted", tot.deleted)
+    csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
+            "changed", tot.changed)
+    csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
+            "unchanged", tot.unchanged)
+    csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
+            "rows_old", tot.rows_old)
+    csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
+            "rows_new", tot.rows_new)
+    csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
+            "orphans_old", tot.orphans_old)
+    csv_row(mut s, "total", empty, empty, empty, empty, empty, empty,
+            "orphans_new", tot.orphans_new)
+    let tids = sorted_tables(ctx)
+    let cids = sorted_cols(ctx)
+    for k in 0..tids.len() {
+        let ti = tids[k]
+        csv_row(mut s, "table", ctx.tables[ti].db,
+                ctx.tables[ti].name, empty, empty, empty, empty,
+                "added", ctx.tables[ti].added)
+        csv_row(mut s, "table", ctx.tables[ti].db,
+                ctx.tables[ti].name, empty, empty, empty, empty,
+                "deleted", ctx.tables[ti].deleted)
+        csv_row(mut s, "table", ctx.tables[ti].db,
+                ctx.tables[ti].name, empty, empty, empty, empty,
+                "changed", ctx.tables[ti].changed)
+        csv_row(mut s, "table", ctx.tables[ti].db,
+                ctx.tables[ti].name, empty, empty, empty, empty,
+                "unchanged", ctx.tables[ti].unchanged)
+        csv_row(mut s, "table", ctx.tables[ti].db,
+                ctx.tables[ti].name, empty, empty, empty, empty,
+                "rows_old", ctx.tables[ti].rows_old)
+        csv_row(mut s, "table", ctx.tables[ti].db,
+                ctx.tables[ti].name, empty, empty, empty, empty,
+                "rows_new", ctx.tables[ti].rows_new)
+        csv_row(mut s, "table", ctx.tables[ti].db,
+                ctx.tables[ti].name, empty, empty, empty, empty,
+                "present_old",
+                if ctx.tables[ti].schema_old { 1 } else { 0 })
+        csv_row(mut s, "table", ctx.tables[ti].db,
+                ctx.tables[ti].name, empty, empty, empty, empty,
+                "present_new",
+                if ctx.tables[ti].schema_new { 1 } else { 0 })
+        for j in 0..cids.len() {
+            let cid = cids[j]
+            if ctx.cols[cid].table == ti && ctx.cols[cid].changed > 0 {
+                csv_row(mut s, "changed_column", ctx.tables[ti].db,
+                        ctx.tables[ti].name, ctx.cols[cid].name,
+                        empty, empty, empty, "rows",
+                        ctx.cols[cid].changed)
+            }
+        }
+    }
+    for k in 0..tids.len() {
+        let ti = tids[k]
+        if ctx.tables[ti].schema_new && !ctx.tables[ti].schema_old {
+            csv_row(mut s, "schema_table_added", ctx.tables[ti].db,
+                    ctx.tables[ti].name, empty, empty, empty, empty,
+                    "present", 1)
+        }
+        if ctx.tables[ti].schema_old && !ctx.tables[ti].schema_new {
+            csv_row(mut s, "schema_table_removed", ctx.tables[ti].db,
+                    ctx.tables[ti].name, empty, empty, empty, empty,
+                    "present", 1)
+        }
+    }
+    for j in 0..cids.len() {
+        let cid = cids[j]
+        let ti = ctx.cols[cid].table
+        if ctx.cols[cid].schema_new && !ctx.cols[cid].schema_old {
+            csv_row(mut s, "schema_column_added", ctx.tables[ti].db,
+                    ctx.tables[ti].name, ctx.cols[cid].name,
+                    empty, empty, empty, "present", 1)
+        }
+        if ctx.cols[cid].schema_old && !ctx.cols[cid].schema_new {
+            csv_row(mut s, "schema_column_removed", ctx.tables[ti].db,
+                    ctx.tables[ti].name, ctx.cols[cid].name,
+                    empty, empty, empty, "present", 1)
+        }
+    }
+    for j in 0..cids.len() {
+        let cid = cids[j]
+        let ti = ctx.cols[cid].table
+        if ctx.cols[cid].schema_old && ctx.cols[cid].schema_new
+            && ctx.cols[cid].type_old != ctx.cols[cid].type_new {
+            csv_row(mut s, "schema_column_changed",
+                    ctx.tables[ti].db, ctx.tables[ti].name,
+                    ctx.cols[cid].name, empty, empty, empty,
+                    "present", 1)
+        }
+    }
+    for k in 0..tids.len() {
+        let ti = tids[k]
+        if ctx.tables[ti].schema_old && ctx.tables[ti].schema_new
+            && !pk_equal(ctx.tables[ti].pk_old,
+                         ctx.tables[ti].pk_new) {
+            csv_row(mut s, "schema_key_changed",
+                    ctx.tables[ti].db, ctx.tables[ti].name,
+                    empty, empty, empty, empty, "present", 1)
+        }
+    }
+    let fids = sorted_fks(ctx)
+    for k in 0..fids.len() {
+        let f = fids[k]
+        let ct = ctx.fks[f].child_table
+        let pt = ctx.fks[f].parent_table
+        if ctx.fks[f].schema_new && !ctx.fks[f].schema_old {
+            csv_row(mut s, "schema_fk_added", ctx.tables[ct].db,
+                    ctx.tables[ct].name, ctx.fks[f].child_col,
+                    ctx.tables[pt].db, ctx.tables[pt].name,
+                    ctx.fks[f].parent_col, "present", 1)
+        }
+        if ctx.fks[f].schema_old && !ctx.fks[f].schema_new {
+            csv_row(mut s, "schema_fk_removed", ctx.tables[ct].db,
+                    ctx.tables[ct].name, ctx.fks[f].child_col,
+                    ctx.tables[pt].db, ctx.tables[pt].name,
+                    ctx.fks[f].parent_col, "present", 1)
+        }
+    }
+    for k in 0..tids.len() {
+        let ti = tids[k]
+        let added = idx_diff_list(ctx.tables[ti].idx_old,
+                                  ctx.tables[ti].idx_new)
+        for j in 0..added.len() {
+            csv_row(mut s, "schema_index_added",
+                    ctx.tables[ti].db, ctx.tables[ti].name,
+                    empty, empty, empty, empty, "present", 1)
+        }
+        let removed = idx_diff_list(ctx.tables[ti].idx_new,
+                                    ctx.tables[ti].idx_old)
+        for j in 0..removed.len() {
+            csv_row(mut s, "schema_index_removed",
+                    ctx.tables[ti].db, ctx.tables[ti].name,
+                    empty, empty, empty, empty, "present", 1)
+        }
+    }
+    for k in 0..fids.len() {
+        let f = fids[k]
+        let ct = ctx.fks[f].child_table
+        let pt = ctx.fks[f].parent_table
+        csv_row(mut s, "foreign_key", ctx.tables[ct].db,
+                ctx.tables[ct].name, ctx.fks[f].child_col,
+                ctx.tables[pt].db, ctx.tables[pt].name,
+                ctx.fks[f].parent_col, "orphans_old",
+                ctx.fks[f].orphans_old)
+        csv_row(mut s, "foreign_key", ctx.tables[ct].db,
+                ctx.tables[ct].name, ctx.fks[f].child_col,
+                ctx.tables[pt].db, ctx.tables[pt].name,
+                ctx.fks[f].parent_col, "orphans_new",
+                ctx.fks[f].orphans_new)
+        csv_row(mut s, "foreign_key", ctx.tables[ct].db,
+                ctx.tables[ct].name, ctx.fks[f].child_col,
+                ctx.tables[pt].db, ctx.tables[pt].name,
+                ctx.fks[f].parent_col, "child_nonnull_old",
+                ctx.fks[f].nonnull_old)
+        csv_row(mut s, "foreign_key", ctx.tables[ct].db,
+                ctx.tables[ct].name, ctx.fks[f].child_col,
+                ctx.tables[pt].db, ctx.tables[pt].name,
+                ctx.fks[f].parent_col, "child_nonnull_new",
+                ctx.fks[f].nonnull_new)
+    }
+    s
+}
+
+// ---------- entry ----------
+
+fn usage() -> str {
+    "usage: delta [--config CONFIG] [--csv] [--chunk-rows N] [--work-dir DIR] [--disk-budget BYTES] OLD.snap NEW.snap\ninputs are blood-mask --snapshot v3 streams, parser pinned to blood-mask/9 (schema lines incl. defaults/indexes/enum/set/auto_increment + typed values + completion receipt); truncated or other-parser streams refuse; receipt verification is stream self-consistency only (input_sha256 not verified against the dump, not a signature); schema comparison is modeled-only (see JSON schema_unmodeled)\nconfig is an override only (schema carries PK/FKs/indexes); it declares:\n  key db.table col1,col2\n  fk db.child.col db.parent.col\nkeys are compared by canonical typed bytes (no collation); output: counts + schema names/types only, never values; JSON default, --csv for CSV\nexit: 0 identical, 1 differences, 2 refusal/usage/incomplete\n"
+}
+
+fn parse_u64_arg(s: str) -> (bool, u64) {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 || b.len() > 15 { return (false, 0) }
+    let v: u64 = 0
+    for i in 0..b.len() {
+        if !is_digit(b[i]) { return (false, 0) }
+        v = v * 10 + (b[i] - 48).to_u64()
+    }
+    (true, v)
+}
+
+fn run(args: Vec<str>) -> u8
+        needs { std.sys.Stdio, std.sys.Fs } {
+    let config_path = ""
+    let csv = false
+    let chunk_rows: u64 = 131072
+    let disk_budget_arg: u64 = 0
+    let work_arg = ""
+    let positional: Vec<str> = []
+    let bad = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--help" || a == "-h" {
+            let _w = try { std.sys.Stdio.write_out(usage())?; true }
+                     catch { std.sys.IoError { .. } => false }
+            return 0
+        } else if a == "--csv" {
+            csv = true
+            i += 1
+        } else if a == "--config" && i + 1 < args.len()
+            && config_path == "" {
+            config_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--chunk-rows" && i + 1 < args.len() {
+            let (ok, v) = parse_u64_arg(args[i + 1])
+            if ok && v >= 1 && v <= 4000000 {
+                chunk_rows = v
+            } else {
+                bad = true
+            }
+            i += 2
+        } else if a == "--disk-budget" && i + 1 < args.len()
+            && disk_budget_arg == 0 {
+            let (ok, v) = parse_u64_arg(args[i + 1])
+            if ok && v >= 1 {
+                disk_budget_arg = v
+            } else {
+                bad = true
+            }
+            i += 2
+        } else if a == "--work-dir" && i + 1 < args.len()
+            && work_arg == "" {
+            work_arg = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--") {
+            bad = true
+            i += 1
+        } else {
+            positional.push(a)
+            i += 1
+        }
+    }
+    if bad || positional.len() != 2 {
+        std.sys.Stdio.eprintln(usage())
+        return 2
+    }
+    let old_path = positional[0].clone()
+    let new_path = positional[1].clone()
+    let ctx = Ctx { tables: [], cols: [], fks: [], comp_fks: [],
+                    err: false, err_msg: "", work: "",
+                    counter: 0, chunk_rows: chunk_rows,
+                    disk_budget: 0, disk_estimate: 0,
+                    disk_live: 0, disk_peak: 0,
+                    parser_old: "", parser_new: "" }
+    // disk-budget preflight: estimate from input sizes refuses
+    // before anything is created (spill peak is bounded by
+    // roughly the combined stream size; live accounting at
+    // checkpoints enforces the budget during the run)
+    let old_st = try { std.sys.Fs.stat(old_path.clone())? }
+                 catch { std.sys.IoError { .. } => {
+                     let msg = "error: cannot read "
+                     msg.push(old_path.clone())
+                     std.sys.Stdio.eprintln(msg)
+                     return 2
+                 } }
+    let new_st = try { std.sys.Fs.stat(new_path.clone())? }
+                 catch { std.sys.IoError { .. } => {
+                     let msg = "error: cannot read "
+                     msg.push(new_path.clone())
+                     std.sys.Stdio.eprintln(msg)
+                     return 2
+                 } }
+    ctx.disk_estimate = old_st.len + new_st.len + 16777216
+    ctx.disk_budget = if disk_budget_arg > 0 { disk_budget_arg }
+                      else { ctx.disk_estimate }
+    if ctx.disk_budget < ctx.disk_estimate {
+        let msg = "error: disk budget "
+        std.text.push_u64(mut msg, ctx.disk_budget)
+        msg.push(" below preflight estimate ")
+        std.text.push_u64(mut msg, ctx.disk_estimate)
+        msg.push(" bytes (closed; nothing created; raise --disk-budget)")
+        std.sys.Stdio.eprintln(msg)
+        return 2
+    }
+    // config (optional override; size-capped, read whole)
+    if config_path != "" {
+    let cst = try { std.sys.Fs.stat(config_path.clone())? }
+              catch { std.sys.IoError { .. } => {
+                  let msg = "error: cannot read config "
+                  msg.push(config_path.clone())
+                  std.sys.Stdio.eprintln(msg)
+                  return 2
+              } }
+    if cst.len > MAX_CONFIG {
+        std.sys.Stdio.eprintln("error: config too large (closed)")
+        return 2
+    }
+    let cdata = try { std.sys.Fs.read(config_path.clone())? }
+                catch { std.sys.IoError { .. } => {
+                    let msg = "error: cannot read config "
+                    msg.push(config_path.clone())
+                    std.sys.Stdio.eprintln(msg)
+                    return 2
+                } }
+    if !parse_config(mut ctx, cdata) {
+        std.sys.Stdio.eprintln(ctx.err_msg.clone())
+        return 2
+    }
+    }
+    // private 0700 work directory (spill holds original values)
+    let work_dir = work_arg.clone()
+    if work_dir == "" {
+        let (pid, nonce) = std.sys.Fs.temp_seed(old_path.clone())
+        work_dir = ".blood-delta-"
+        std.text.push_i64(mut work_dir, pid.to_i64())
+        work_dir.push("-")
+        std.text.push_u64(mut work_dir, nonce)
+        work_dir.push(".work")
+    }
+    let created = try {
+        std.sys.Fs.create_dir_mode(work_dir.clone(), 448u32)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let verified = false
+    if created {
+        if open_read_dir(work_dir.clone()) {
+            // setgid-clearing/mode set happens inside the check
+        }
+        let st = try { std.sys.Fs.lstat(work_dir.clone())? }
+                 catch { std.sys.IoError { .. } => {
+                     std.sys.Stat {
+                         kind: std.sys.FileKind.Other, len: 0,
+                         modified: std.time.Timestamp { ns: 0 },
+                         inode: 0 }
+                 } }
+        verified = st.kind == std.sys.FileKind.Dir
+            && st.mode % 4096 == 448
+    }
+    if !verified {
+        if created { remove_tree_quiet(work_dir.clone()) }
+        std.sys.Stdio.eprintln(
+            "error: cannot create private 0700 work directory (closed; --work-dir must not already exist)")
+        return 2
+    }
+    ctx.work = work_dir.clone()
+    let old_runs: Vec<str> = []
+    let new_runs: Vec<str> = []
+    let old_sorter = sorter_new(chunk_rows)
+    let new_sorter = sorter_new(chunk_rows)
+    let code: u8 = 2
+    // both streams are receipt-verified and both schemas known
+    // before any assembly or comparison commits
+    if ingest(mut ctx, old_path.clone(), false, mut old_sorter)
+        && ingest(mut ctx, new_path.clone(), true, mut new_sorter)
+        && resolve_keys(mut ctx)
+        && assemble_snapshot(mut ctx, false, mut old_runs,
+                             mut old_sorter)
+        && assemble_snapshot(mut ctx, true, mut new_runs,
+                             mut new_sorter)
+        && compare_rows(mut ctx, mut old_runs, mut new_runs) {
+        let tot = compute_totals(ctx)
+        let out = if csv { build_csv(ctx, tot) }
+                  else { build_json(ctx, tot) }
+        let wok = try { std.sys.Stdio.write_out(out)?; true }
+                  catch { std.sys.IoError { .. } => false }
+        if wok {
+            let dmsg = "disk budget="
+            std.text.push_u64(mut dmsg, ctx.disk_budget)
+            dmsg.push(" estimate=")
+            std.text.push_u64(mut dmsg, ctx.disk_estimate)
+            dmsg.push(" peak_observed=")
+            std.text.push_u64(mut dmsg, ctx.disk_peak)
+            dmsg.push(" work=private-0700 files=0600")
+            std.sys.Stdio.eprintln(dmsg)
+            code = if tot.identical { 0 } else { 1 }
+        } else {
+            std.sys.Stdio.eprintln("error: cannot write stdout")
+            code = 2
+        }
+    } else {
+        std.sys.Stdio.eprintln(
+            if ctx.err_msg != "" { ctx.err_msg.clone() }
+            else { "error: refused (closed)" })
+        code = 2
+    }
+    remove_tree_quiet(work_dir.clone())
+    code
+}
+
+// Open the work dir and force mode 0700 (clears inherited setgid).
+fn open_read_dir(path: str) -> bool needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? }
+             catch { std.sys.IoError { .. } => return false }
+    let _m = try { std.sys.set_file_mode(fd, 448u32)?; true }
+             catch { std.sys.IoError { .. } => false }
+    let _c = try { std.sys.Fs.close(move fd)?; true }
+             catch { std.sys.IoError { .. } => false }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.sys.Host } {
+        run(std.os.args())
+    }
+}
+
+test "canonical numbers" {
+    assert canon_str("1.0") == "1e0"
+    assert canon_str("1.00") == "1e0"
+    assert canon_str("1e0") == "1e0"
+    assert canon_str("10e-1") == "1e0"
+    assert canon_str("+1") == "1e0"
+    assert canon_str("-0") == "0"
+    assert canon_str("-0.00e10") == "0"
+    assert canon_str("100") == "1e2"
+    assert canon_str("1e2") == "1e2"
+    assert canon_str("0x64") == "1e2"
+    assert canon_str("0x10") == "16e0"
+    assert canon_str("0b101") == "5e0"
+    assert canon_str(".5") == "5e-1"
+    assert canon_str("0.50") == "5e-1"
+    assert canon_str("5.") == "5e0"
+    assert canon_str("-12.30") == "-123e-1"
+    assert canon_str("12345678901234567890")
+        == "1234567890123456789e1"
+    assert canon_str("12345678901234567891")
+        == "12345678901234567891e0"
+    assert canon_str("1e100") == canon_str("10e99")
+    assert canon_str("0.001") == "1e-3"
+    assert canon_str("") == "!"
+    assert canon_str("1.2.3") == "!"
+    assert canon_str("0x") == "!"
+    assert canon_str("1e") == "!"
+    assert canon_str("--1") == "!"
+    assert canon_str("1a") == "!"
+}
+
+test "bytes and utf8" {
+    assert cmp_bytes([1u8, 2u8], [1u8, 2u8, 0u8]) == -1
+    assert cmp_bytes([2u8], [1u8, 9u8]) == 1
+    assert valid_utf8([104u8, 105u8])
+    assert valid_utf8([195u8, 169u8])
+    assert !valid_utf8([255u8])
+    assert !valid_utf8([192u8, 128u8])
+    assert !valid_utf8([237u8, 160u8, 128u8])
+    assert name_str([255u8]) == "hex:ff"
+}

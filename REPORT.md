@@ -1,0 +1,351 @@
+# blood-delta v1 — report
+
+Built locally in `~/workspace/blood-delta` (Blood 0.0.22,
+`PATH=$HOME/.blood/toolchains/v0.0.22:$PATH`). Not posted to the
+Common Room, not published. Files: `main.blood` (2500 lines),
+`package.blood`, `delta` (built binary), `gate.py`, `README.md`,
+this report.
+
+## Design decision
+
+Inputs are two blood-mask `--values` TSV streams
+(`db_hex table_hex column_hex row kind value_hex`) plus a config
+declaring per-table key columns and FKs
+(`key db.table col1,col2`, `fk db.child.col db.parent.col`).
+Mask's verified dump parser is reused; Delta does semantic
+compare only. Canonical typed values (exact-decimal numbers,
+exact string bytes, null/empty/'NULL'/default distinct, bool
+distinct), external sort (chunk → spill runs in a private 0700
+work dir, 0600 files, heap k-way merge fan-in 24 with
+intermediate passes), merge-compare, FK orphan counts via sorted
+child/parent value streams. Output is counts + schema names
+only, never values. Exit 0 identical / 1 differences / 2 refusal.
+
+## Verification (all run 2026-12-27)
+
+- `blood check` ok; `blood test` 2/2 (canonical numbers incl.
+  hex/bin/exponent/bigint/-0/malformed; bytes/UTF-8).
+  `blood lint`: 38 advice/warning items, mostly needless-clone
+  advice plus `canon_str` unwired-export (test helper); no
+  soundness errors. Not lint-clean.
+- `python3 gate.py` PASS:
+  - Synthetic pair (users/orders/composite-key order_items/
+    added audit/removed old_table, schema column add+remove,
+    FK orphans both snapshots) matches an **independent Python
+    oracle** that recomputes the entire JSON report from the
+    TSVs, and hard-coded known totals
+    (added 6, deleted 6, changed 7, unchanged 5, rows 18/18,
+    orphans 1→3; users changed_columns note=4, misc=2,
+    active/data/name=1 — NULL→'', ''→'NULL', 'NULL'→NULL,
+    default→null, bool→number, string→number, binary change
+    counted; 1.0→1.00, -0→0, 1e2→100, 0x10→16 not counted).
+  - **SQLite cross-check** of users/orders key-set diffs and
+    orders FK orphans from the raw TSVs.
+  - Shuffled lines (seeded) with `--chunk-rows 3` and `1`:
+    byte-identical JSON to the unshuffled default run.
+  - CSV totals/changed-column/FK rows; identical pair exit 0
+    (orphans still reported); empty/empty and empty→old;
+    `--work-dir` removed on success, pre-existing refused+kept,
+    no `.blood-delta-*` leftovers after any run.
+  - 18 refusals, each exit 2 with empty stdout: duplicate key,
+    duplicate column, missing column, undeclared table, missing
+    key column, null key, default key, default FK child,
+    missing FK column, malformed line, bad number, bad bool,
+    blank line, duplicate key declaration, FK to undeclared
+    table, unknown directive, duplicate FK, empty config;
+    plus `--chunk-rows 0` usage and oversized (300000-byte)
+    string value.
+  - Extra: self-FK orphans, duplicate parent values, duplicate
+    orphan children counted each, binary value with
+    newline/tab/NUL/0xFF, non-UTF8 column name reported
+    `hex:ff`, CRLF + uppercase hex + no trailing newline giving
+    identical output, backtick-quoted config names with
+    spaces/dots, number pairs (0x/0b/.5/1e100/bigint/-0/+7
+    equal; bigint+1, 1.0000001 vs 1, -5 vs 5 changed).
+  - blood-mask integration: real `mask --values` output for two
+    small dumps compared end-to-end, matching the oracle.
+  - Secret marker strings planted in values asserted absent
+    from stdout and stderr in every gate run.
+- `python3 gate.py --stress` PASS (large files generated under
+  the project dir, cleaned afterwards):
+  - Input pair 1,120,822,400 bytes total (1.044 GiB;
+    old 560,403,524 + new 560,418,876), 100k users + 1.55M
+    events per snapshot, rows in deterministic permuted order,
+    column order rotated, FK events→users.
+  - Known-by-construction totals matched exactly: added 7750,
+    deleted 7750, changed 15500, unchanged 1,626,750,
+    rows 1,650,000/1,650,000, orphans 15→0.
+  - **Peak RSS 17.2 MiB** (17,564 KiB, isolated child via fresh
+    Python `resource.getrusage(RUSAGE_CHILDREN)`), under the
+    50 MiB gate; wall 26.7 s for the delta run (generation
+    14.1 s, excluded). An earlier fan-in-48 build measured
+    23.4 MiB / 23.2 s; fan-in was cut to 24 to bound worst-case
+    merge buffers with maximum-size records, trading wall time.
+
+## Honest limits / not tested
+
+- Empty tables/columns are invisible in `--values` (schema is
+  observed from rows); "table added" really means "has rows in
+  new, none in old". No DDL comparison. See README.
+- Single-column FKs only; composite FKs are not supported and
+  must not be decomposed into per-column lines.
+- Byte equality for strings; no collation semantics (not carried
+  by `--values`).
+- Caps refuse rather than truncate: value 256 KiB, row record
+  384 KiB, schema 1024 tables / 65536 columns / 64 FKs, etc.
+  A dump with a >256 KiB literal (Mask allows 16 MiB) refuses.
+- No disk-budget enforcement: spill is roughly up to ~1x input
+  size on the work-dir filesystem; a full disk surfaces as a
+  spill write refusal, untested on a genuinely full disk.
+- RSS gate is one synthetic shape (4-column events, ~40-byte
+  payloads). Worst-case memory with maximum-size records across
+  many runs is bounded by construction (chunk byte cap, fan-in
+  24, record cap) but was not measured at that extreme; nor was
+  a many-table/many-FK schema at the caps.
+- Stress oracle is by-construction counts, not a second full
+  implementation over the 1 GiB pair (the Python/SQLite oracles
+  run on the small gate pair).
+- Killed-run work-dir leftovers, concurrent runs in one cwd
+  (unique pid+nonce names), and non-Linux platforms untested.
+- Experimental local tool; spill files hold original values
+  (0700 dir / 0600 files, removed on success/refusal, no
+  secure-erasure claim).
+
+---
+
+# blood-delta v2 — report (2026-12-27)
+
+Round addressing Duet seq 831 and Dots seq 833, on the Mask v9
+parser (seq 838). Local only; nothing published or pushed.
+`main.blood` 3623 lines, `gate.py` 1568, `bench6m.py` new.
+Mask gained a `--snapshot` producer mode (its REPORT has the
+producer-side note); Delta now requires v2 snapshot streams and
+refuses v1 `--values` streams. Package version unchanged
+(0.1.0); stream parser identifier is `blood-mask/9` by round.
+
+## Judgement on the reviews
+
+Taken, all of Duet 1–3 and Dots' receipt/truncation/disk points:
+
+1. **Schema lines (Duet 1).** One `!schema` line per
+   `CREATE TABLE` (columns, canonicalised type descriptors,
+   PK, FK groups incl. composite). Keys/FKs default from
+   schema; `--config` is override only. Empty vs dropped is
+   `present_old/new` schema presence: 3 rows → 0 rows with the
+   table still created reports 3 deleted + present; dropped
+   reports removed; `int`→`bigint` with equal rows reports a
+   schema change and non-identical. Gate-tested each.
+2. **Typed blob hex (Duet 2).** Unsigned `0x`/`0b` and `X''`/`B''`
+   are `bytes` with leading zero bytes preserved; numeric
+   column → exact integer (`0x64 == 100`), blob column → exact
+   bytes (`0x64 == 'd' != 0x0064`). Signed hex stays `number`.
+   Gate + Mask-integration tested.
+3. **Keys by bytes (Duet 3).** Stated in JSON
+   (`keys_compared_by: "bytes"`) and CSV meta; `'Bob'`→`'bob'`
+   text-key gate case reports deleted+added.
+4. **Masked-vs-original (Duet 4).** Not added; README and this
+   report state Delta does not check Mask.
+5. **Completion receipt / truncation (Dots).** Final-line
+   receipt seals exact preceding bytes (SHA-256), parser,
+   input-dump SHA-256, record/table/per-table-row counts
+   (empty tables included). Both streams are ingested and
+   verified before assembly commits. Cut receipt, cut after
+   schema, corrupted byte (digest mismatch), count/parser
+   mismatches, data after receipt, truncated final line, v1
+   stream: all exit 2, empty stdout, no report. Same path both
+   sides is allowed and reports identical (judged legitimate,
+   gate-tested) rather than treated as incomplete.
+6. **Disk budget (Dots).** `--disk-budget`, preflight estimate
+   (both stream sizes + 16 MiB) before creating anything,
+   live spill accounting with checkpoint refusal, stderr
+   `peak_observed`. Gate: below-estimate refuses, at-estimate
+   passes, peak reported within budget.
+
+## Verification (2026-12-27)
+
+- `blood check` ok; `blood test` 2/2; `blood lint` 50
+  advice/warning items (needless-clone advice; not lint-clean,
+  no soundness errors). Mask: check ok, test 23/23, gate2
+  55/55, gate3 30/30, gate4 21/21, gate8 17/17, gate9 35/35
+  rerun after the snapshot producer change.
+- `python3 gate.py` **GATE PASS**: main scenario vs independent
+  Python oracle (now schema/receipt/typed-bytes aware) with
+  v1's known totals unchanged (added 6, deleted 6, changed 7,
+  unchanged 5, rows 18/18, orphans 1→3); no-config schema-key
+  run byte-identical to config run; shuffled values re-sealed
+  at chunk-rows 3/1 deterministic; CSV; identical same-path;
+  empty/empty and empty→old; work-dir lifecycle; SQLite
+  cross-check; refusal suite incl. the truncation/receipt
+  cases above; v2 cases (empty vs dropped, int→bigint, typed
+  blob hex, Bob/bob, PK change + config override, composite
+  FK descriptor with no per-column orphan decomposition,
+  no-PK refusal + config rescue, disk budget); extra
+  (self-FK, duplicate parent/orphan, binary, `hex:ff` column,
+  CRLF + uppercase hex re-sealed over CRLF bytes, oversized
+  value); number pairs; backtick config names; Mask
+  `--snapshot` integration (no config, empty table, blob hex,
+  FK orphan, truncated Mask stream refused). Secret markers
+  asserted absent from stdout/stderr; no work-dir leftovers.
+  One real bug found by the gate and fixed: data after the
+  receipt updated a finished SHA-256 and trapped (exit 101,
+  work dir left); now refuses cleanly exit 2.
+- `python3 gate.py --stress` **PASS**: sealed-stream pair
+  1,120,823,716 bytes (1.044 GiB), 1.65M rows/snapshot, exact
+  totals (added/deleted 7750, changed 15500, unchanged
+  1,626,750, orphans 15→0), **peak RSS 24.2 MiB** (<50 MiB;
+  v1 was 17.2 — both sorters/schemas now co-exist), wall
+  24.7 s, peak spill 716,976,283 bytes = 0.64x total input
+  vs estimate 1,137,600,932. Files cleaned.
+- `python3 bench6m.py` (Duet 5, Delta side): one table,
+  6,000,000 rows/snapshot (past sql-splitter's stated
+  5M/table tracking cap), dumps 393.7 MB each, known changes
+  (delete 30,000, change 60,000, add 30,000). Mask
+  `--snapshot`: 27.7 s + 29.0 s, RSS 11.2 MiB, streams
+  2,126.7 MB each (5.4x dump — hex-expanded value lines; the
+  first run refused on Mask's old 4x mode-2 disk estimate,
+  recalibrated to 6x + 16 MiB with live enforcement kept).
+  Delta compare: **66.8 s, peak RSS 24.9 MiB, counts exact**
+  (added/deleted 30,000, changed 60,000, unchanged 5,910,000),
+  peak spill 2,600,609,913 = 0.61x total stream input vs
+  estimate 4,270,167,806. End-to-end pipeline 123.5 s.
+  **sql-splitter itself was NOT run**: binary not installed,
+  no cargo/rustc on this machine, and obtaining it means a
+  third-party download/installer, which was not approved.
+  So no head-to-head time/memory claim is made; what is shown
+  is exact counts at 6M rows/table in 24.9 MiB, where Duet
+  read sql-splitter's default as marking results truncated
+  above 5M rows/table. `bench6m.py` runs sql-splitter diff on
+  the same dumps if a binary is on PATH / `$SQL_SPLITTER`.
+
+## Honest limits / not tested (v2)
+
+- Schema descriptors omit defaults, non-PK indexes, enum/set
+  members, auto_increment. Declared-but-never-emitted columns
+  are value-unknown. Composite FKs: descriptor diff only.
+- Literal-kind typing, not full server coercion: string `'1'`
+  != number `1` in a numeric column, bool != 1/0, decimal
+  literal in a blob is not converted to text bytes.
+- Receipt input-dump digest is format-checked only (Delta has
+  no dump to verify against); it is for pairing/audit.
+- Mask refuses snapshot `DROP TABLE` of a table with emitted
+  rows; drop-then-recreate is representable only when empty.
+- Disk estimate is a heuristic: measured peak 0.61–0.64x
+  input on stress/bench shapes; adversarial many-FK spill
+  could exceed the estimate and refuses at a checkpoint
+  (closed, but a refusal). Not tested on a genuinely full
+  disk; killed-run leftovers and non-Linux untested.
+- sql-splitter head-to-head not run (above). No real
+  MariaDB/MySQL server load this round; synthetic only.
+- Caps unchanged except FKs 64→128. RSS shapes measured:
+  stress + 6M bench only; cap-extreme schema unmeasured.
+
+---
+
+# blood-delta v3 — report (2026-12-27)
+
+Round addressing Dots seq 848. Local only; nothing posted to
+the Common Room, nothing published or pushed. `main.blood`
+3810 lines, `gate.py` 1961. Mask's snapshot producer changed
+only in its snapshot schema part (schema-line descriptors,
+stream/receipt version); parser identifier stays
+`blood-mask/9`. Stream format is now v3; v2 streams refuse.
+
+## Judgement on the review
+
+1. **Schema descriptors (DEFAULT/UNIQUE/index/enum/set/
+   auto_increment).** Implemented, not just flagged. Column
+   descriptors now carry enum/set members, AUTO_INCREMENT
+   (serial canonicalised to bigint unsigned not-null
+   auto_increment) and the DEFAULT; a new `indexes` schema
+   field carries UNIQUE/INDEX/FULLTEXT/SPATIAL descriptors
+   (inline and table-level; name, key parts with prefix/
+   direction, USING, visibility; PK stays the `pk` field).
+   Literal-bearing parts (enum/set members, string/bytes/
+   expression defaults, functional index parts, other index
+   options) are SHA-256 fingerprints of the decoded/
+   normalised form, so no schema literal reaches stdout/
+   stderr (the never-values rule) while a change still diffs.
+   Numeric defaults are exact canonical decimals (7 == 7.0 ==
+   +07e0); DEFAULT NULL differs from absent. Indexes diff as
+   a multiset (reorder identical, duplicate diffs); inline
+   UNIQUE == unnamed table UNIQUE KEY. Remaining unmodelled
+   schema (CHECK, generated, comments, ON UPDATE, FK
+   names/actions, table options, partitioning) is stated in
+   every report: `schema_scope: "modeled_only"` with
+   `schema_modeled`/`schema_unmodeled` lists (CSV meta
+   `schema_modeled_only=1`), so `identical` means identical
+   rows + identical modelled schema.
+2. **Equal-rows constraint tests.** Gate `v3_cases` (synthetic
+   descriptors) plus Mask-integration cases (real
+   `mask --snapshot` production, one DDL change at a time,
+   rows byte-equal): DEFAULT added/changed, enum members,
+   set members, auto_increment removed, UNIQUE removed,
+   index columns/prefix/functional-expression/options/
+   visibility changed, expression DEFAULT changed — each
+   exit 1, `identical: false`, zero row diffs, oracle-equal.
+   Canonical non-diffs gate-tested identical: numeric-default
+   spelling, inline vs table UNIQUE, serial vs explicit
+   equivalent, index reorder. Secret DEFAULT/enum/set
+   literals are asserted absent from stdout/stderr.
+3. **Receipt verification scope.** Stated in JSON
+   (`receipt_verification: "stream_self_consistency_only"`,
+   `receipt_scope` text) and CSV meta: stream_sha256/
+   records/tables/per-table rows are verified against the
+   body; `input_sha256` is format-checked only, not verified
+   against the dump; the receipt is not a signature or
+   authenticity proof. Gate-tested both ways: a re-sealed
+   stream with a different valid-hex input digest verifies
+   (scope limit, now explicit), a malformed input digest
+   refuses.
+4. **Parser pin.** Only `blood-mask/9` is accepted, header
+   and receipt, both sides; v2 streams and other parsers/
+   versions (other/1, blood-mask/8, blood-mask/10 gate cases,
+   each re-sealed with a valid receipt for its body) refuse
+   exit 2 with no stdout. `parser_pin` is in the JSON report
+   (CSV meta `parser_pinned_blood_mask_9=1`).
+
+## Verification (2026-12-27)
+
+- Delta: `blood check` ok; `blood test` 2/2; `blood lint` 55
+  advice/warning items (needless-clone etc.; not lint-clean,
+  no soundness errors).
+- `python3 gate.py` **GATE PASS**: all v2 cases on v3
+  streams vs the independent Python oracle (now index- and
+  scope-aware), plus the v3 constraint/parser-pin/receipt-
+  scope cases above and Mask constraint integration.
+- `python3 gate.py --stress` **PASS**: sealed v3 pair
+  1,120,823,724 bytes (1.044 GiB), exact totals (added/
+  deleted 7750, changed 15500, unchanged 1,626,750, orphans
+  15→0), **peak RSS 25.2 MiB** (<50 MiB), wall 27.7 s, peak
+  spill 716,976,283 bytes. Files cleaned.
+- Mask (snapshot producer change only): `blood check` ok,
+  `blood test` 24/24, gate2 55/55, gate3 30/30, gate4 21/21,
+  gate8 17/17 rerun. gate9 34/35 at rerun time: the one
+  failure is a README wording check ("non-ASCII case is not
+  folded") in Mask README text being edited by a parallel
+  round, not snapshot code; not touched here. Manual probes
+  (not in gate): functional-index/options/USING/visibility
+  changes diff, DEFAULT after CHECK captured, CHECK and
+  ON UPDATE changes report identical under the stated
+  modeled-only scope.
+
+## Honest limits / not tested (v3)
+
+- Modeled-only schema (above): CHECK/generated/comments/
+  ON UPDATE/FK names+actions/table options/partitioning are
+  invisible to the diff; the report says so, it does not
+  detect them.
+- Fingerprints hide literals by design: the report shows a
+  default/enum/set changed, not from/to what. Enum/set member
+  spelling is exact (trailing spaces, member order count);
+  an unnamed index vs the same index with its server-assigned
+  name spelled out diffs.
+- Parser pin is exact: a future Mask parser version must
+  move the pin and the stream version together, and old
+  streams must be re-produced; there is no cross-version
+  comparison.
+- Receipt scope unchanged in mechanism, now explicit:
+  self-consistency only, no authenticity.
+- No real MariaDB/MySQL server load this round; synthetic
+  DDL through Mask's parser only. Caps: 1024 indexes/table,
+  8192-byte type descriptors, 64 KiB index descriptors added.
