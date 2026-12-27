@@ -1033,3 +1033,155 @@ gate checks the wording. The v8 header comment in
 - Delta only: `main.blood`, `gate.py`, `delta` (rebuilt),
   `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
   not edited.
+
+## v9 (Duet seq 943, Dots seq 944)
+
+Local only; nothing published, pushed, opened as a PR, spent,
+or posted to the Common Room. `main.blood` 6639 lines,
+`gate.py` 5695. The stream remains v4 (parser pin
+`blood-mask/9`). No Mask change was needed or made; the
+gate's Mask integration cases ran against the existing
+`../blood-mask/mask` binary. `~/workspace/blood-mask` was
+not edited.
+
+### Judgement
+
+**Taken (blocking).** `rows_identical` was true when a
+populated column was dropped, a DEFAULT column added, a
+column renamed, or an empty table added/dropped, because
+row matching compares only the columns common to both
+schemas and added/deleted/changed stayed 0. Reproduced
+first on the v8 binary: all four cases (drop populated
+`note`, add DEFAULT `note`, rename `note`->`memo`, empty
+table added and dropped) exit 1 with
+`rows_identical: true` and 0 row diffs; a skipped table
+with equal receipt counts beside a dropped column was
+`null`. There is no column-rename pairing in Delta (a
+renamed column is `columns_removed` + `columns_added`),
+and none was added.
+
+The rule now, stated in one sentence in the README:
+`rows_identical` is **false as soon as any table or
+column is added or removed** — dropped populated column,
+added DEFAULT column, renamed column (removed+added; a
+renamed table likewise), empty table added/dropped — and
+it never changes the exit code. Implementation is one
+term in `compute_totals`: `tables_added + tables_removed
++ cols_added + cols_removed > 0` joins the provably-differ
+side, so false outranks the skipped-equal-counts null
+(skipped equal counts + dropped column, and + added empty
+table, are false with CSV `rows_identical_unknown=0`, not
+null). The README and `--help` state the common-column
+scope explicitly: matched rows compare only columns
+common to both schemas, which is why the shape change
+needs its own false.
+
+Kept true (exit still 1, 0 row diffs, JSON+CSV+oracle):
+renamed unique key/index, renamed FK, primary key
+changed to another existing column, type change with
+equal values, default change with equal values, CHECK
+presence added, and view+trigger skipped items added.
+Null is unchanged when a table is skipped with equal
+receipt counts and nothing else provably differs.
+
+Not-blocking takes:
+
+- **(a) FK rename + rule follows.** An index rename that
+  is the backing index of an FK constraint renamed with
+  a rule change (ON DELETE `no_action` -> `cascade`,
+  reported as one `foreign_key_meta_changed` entry naming
+  both constraints, not a `foreign_keys_renamed` entry)
+  now carries `follows_foreign_key: "<new name>"`, JSON
+  and CSV, single-column and composite. `idx_follows_fk`
+  accepts `fk_is_renamed || fk_meta_changed` (composite
+  likewise) with both constraint names known and
+  different, still requiring same table, index old/new
+  names equal to constraint old/new names, and plain
+  index key columns equal to the FK child columns; the
+  columns-differ negative still gives `null`. A rule
+  change under an unchanged constraint name cannot match
+  (both index names would have to equal that one name).
+- **(b) README workaround.** For real
+  mysqldump/mariadb-dump trigger/view shapes Mask's
+  snapshot producer still refuses (conditional-comment
+  fragments around a view/trigger), the README (views/
+  triggers section and Limits) documents re-dumping with
+  `--skip-triggers` plus one `--ignore-table=db.view_name`
+  per view, and states the trade: excluded views/triggers
+  are absent from the stream, not named `skipped_items`,
+  so the report does not cover them.
+
+### Verification (2026-12-27, Blood 0.0.22)
+
+- Delta: `blood check` ok; `blood test` passed=2
+  failed=0 (cached); `blood build -o delta` ok.
+  `blood lint` exit 1, 92 advice/warning items (70
+  needless-clone, 9 clone-in-loop, 6 manual-for-else, 5
+  bool-param-flag, 1 indexed-for-mut, 1 unwired-export;
+  same count as v8); not lint-clean, no soundness errors.
+- Delta `python3 gate.py`: **GATE PASS**, 215 `ok` lines
+  (v8: 209; +6 v9 lines). The independent Python oracle
+  implements the same shape rule and the widened
+  `follows_foreign_key`, so every oracle-compared case
+  checks both. New `v9_cases`, each JSON + CSV parity
+  (`rows_identical` 1/0, `rows_identical_unknown` 1
+  exactly when JSON is null, same exit) + oracle:
+  false on drop populated note / add DEFAULT column /
+  rename column / empty table added / dropped / renamed
+  / column added to an empty table (all 0 row diffs,
+  exit 1); skipped equal counts + dropped column or
+  added empty table = false, not null; true kept for the
+  seven schema-only cases above; FK rename+CASCADE
+  follows (single + composite, meta-changed naming both,
+  `rows_identical: true`) and its columns-differ
+  negative; README/help wording (one-sentence rule,
+  common-column scope, workaround flags). Secret markers
+  asserted absent from stdout/stderr; no work-dir
+  leftovers.
+- Manual probe of the four named cases on the rebuilt
+  binary: drop note, add DEFAULT column, rename column,
+  empty table dropped, empty table added — each exit 1,
+  JSON `rows_identical: false`, CSV `rows_identical,0`
+  with `rows_identical_unknown,0`.
+- Delta `python3 gate.py --stress`: **STRESS PASS**,
+  1,120,823,780-byte pair (1.044 GiB), wall 25.09 s,
+  peak RSS 25.3 MiB (<50 MiB), peak spill 716,976,283
+  bytes, totals exact (added/deleted 7750, changed
+  15500, unchanged 1,626,750, rows
+  1,650,000/1,650,000, orphans 15->0, skipped 0/0),
+  files cleaned. This single stress timing is not a
+  speed-gain claim.
+- Mask was not edited or rebuilt in this round; the
+  gate's Mask integration cases ran against the existing
+  `../blood-mask/mask` binary and passed (included in
+  the 215).
+
+### Failed / untested / not taken (v9)
+
+- Failed in final runs: none. Lint is not clean (above).
+- No column/table rename pairing was added, by design:
+  a renamed column/table is removed+added and therefore
+  `rows_identical: false` even when every value is
+  unchanged. Pairing renamed columns by type/position/
+  values would be a heuristic and is not claimed.
+- The four shape cases and rename+CASCADE follows are
+  synthetic hand-made streams checked against the
+  independent oracle (plus the gate's existing Mask-DDL
+  integration for other shapes); no real MySQL/MariaDB
+  server dump with a dropped/renamed column or a
+  renumbered FK with a rule change was run by us.
+- The `--skip-triggers`/`--ignore-table` workaround is
+  documented, not re-measured here: it is the workaround
+  Duet measured for the refused real-dump trigger/view
+  fragments (v7 note); the Mask producer fix for those
+  shapes remains not taken here (`blood-mask` untouched).
+- `bench6m.py` not rerun; no new 6M-row timing or
+  speed-gain claim. Over-6M-row / 10 GB shapes, a kill
+  while draining, and routines/events remain untested
+  (as in v8).
+
+### Files changed (v9)
+
+- Delta only: `main.blood`, `gate.py`, `delta` (rebuilt),
+  `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
+  not edited.

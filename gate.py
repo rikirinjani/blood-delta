@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate for blood-delta v8.
+"""Gate for blood-delta v9.
 
 Default: synthetic snapshot-stream pair with known changes
 (composite key, NULL/empty/'NULL'/default/binary/bool/number
@@ -1139,10 +1139,13 @@ def oracle(config_text, old_path, new_path, strict=False,
         left_new.sort(key=idx_sort_key)
         paired_new = [False] * len(left_new)
         table_renamed, table_removed = [], []
-        # v7 follows_foreign_key: renamed FK (single or
-        # composite) on this table whose constraint old/new
-        # names equal the index old/new names and whose
-        # child columns equal the index plain key columns
+        # v7/v9 follows_foreign_key: FK (single or
+        # composite) on this table whose constraint name
+        # changed -- name-only rename (v7) or rename plus
+        # rule change (v9 meta-changed) -- whose constraint
+        # old/new names equal the index old/new names and
+        # whose child columns equal the index plain key
+        # columns
         def follows_fk(old_name, new_name, desc):
             if not old_name or not new_name:
                 return None
@@ -1162,7 +1165,13 @@ def oracle(config_text, old_path, new_path, strict=False,
                     return None
             for entries in (fk_entries, comp_entries):
                 for e in entries:
-                    if not fk_renamed(e):
+                    if not (fk_renamed(e)
+                            or fk_meta_changed(e)):
+                        continue
+                    if not e["names"][0] \
+                            or not e["names"][1] \
+                            or e["names"][0] \
+                            == e["names"][1]:
                         continue
                     (cdb, ct, ccols), _pp = e["endpoint"]
                     child = [ccols] if isinstance(
@@ -1270,11 +1279,15 @@ def oracle(config_text, old_path, new_path, strict=False,
                          for k in sorted(item_map)]
     totals["skipped_tables"] = len(skipped)
     totals["skipped_items"] = len(skipped_items_out)
-    # v7 rows_identical tri-state: false if compared rows
-    # provably differ or a skipped table's receipt counts
-    # differ; null if a table was skipped (equal counts)
-    # and nothing provably differs; else true. No exit
-    # code effect (oracle exit is derived by callers from
+    # v7/v9 rows_identical tri-state: false as soon as
+    # any table or column is added or removed (v9; a
+    # renamed column/table is removed+added, row matching
+    # itself compares only common columns), if compared
+    # rows provably differ, or if a skipped table's
+    # receipt counts differ; null if a table was skipped
+    # (equal counts) and nothing else provably differs
+    # (false outranks null); else true. No exit code
+    # effect (oracle exit is derived by callers from
     # identical/complete as before).
     skipped_counts_differ = any(
         (snaps[0]["receipt_rows"].get(t, 0)
@@ -1282,8 +1295,12 @@ def oracle(config_text, old_path, new_path, strict=False,
         != (snaps[1]["receipt_rows"].get(t, 0)
             if t in schemas[1] else 0)
         for t in skipped)
+    shape_changed = any(schema_out[k] for k in (
+        "tables_added", "tables_removed",
+        "columns_added", "columns_removed"))
     if totals["added"] + totals["deleted"] \
             + totals["changed"] > 0 \
+            or shape_changed \
             or skipped_counts_differ:
         rows_identical = False
     elif skipped:
@@ -1554,6 +1571,7 @@ def gate():
         v6_cases(tmp)
         v7_cases(tmp)
         v8_cases(tmp)
+        v9_cases(tmp)
         mask_integration(tmp)
         mask_v4_cases(tmp)
         mask_v5_cases(tmp)
@@ -4335,6 +4353,391 @@ def v8_cases(tmp):
           "v8 README FK cap wording")
     print("ok v8 README: FK cap stated per snapshot, "
           "256 pre-pair union bound")
+
+
+def v9_cases(tmp):
+    # Duet seq943 + Dots seq944: rows_identical was true
+    # when a populated column was dropped, a DEFAULT
+    # column added, a column renamed, or an empty table
+    # added/dropped, because row matching compares only
+    # common columns and added/deleted/changed stayed 0.
+    # Rule (v9): false as soon as any table or column is
+    # added or removed (renamed column/table =
+    # removed+added, no rename pairing for columns or
+    # tables); false outranks the skipped-equal-counts
+    # null. Kept true: renamed key/index/FK, type/default
+    # change with equal values, CHECK presence, skipped
+    # view/trigger. Exit codes unchanged. Not-blocking
+    # takes: (a) an FK renamed plus rule-changed (ON
+    # DELETE cascade) still marks its backing index
+    # rename follows_foreign_key; (b) README documents
+    # the --skip-triggers/--ignore-table dump workaround
+    # for refused trigger/view shapes. Every case below
+    # is checked JSON + CSV + independent oracle.
+    def csv_rows(text):
+        return list(csv.DictReader(io.StringIO(text)))
+
+    def csv_count(rows, section, metric=None, value=None):
+        return sum(1 for r in rows
+                   if r["section"] == section
+                   and (metric is None
+                        or r["metric"] == metric)
+                   and (value is None
+                        or r["value"] == str(value)))
+
+    def pair(old, new, label):
+        p, oldp, newp = run_pair(tmp, old, new)
+        got = json.loads(p.stdout) if p.stdout else {}
+        check(got == oracle("", oldp, newp),
+              f"v9 {label} oracle: {got}")
+        pc, _o, _n = run_pair(tmp, old, new, args=["--csv"])
+        rows = csv_rows(pc.stdout)
+        want = 1 if got.get("rows_identical") is True else 0
+        unknown = 1 if got.get("rows_identical") is None \
+            else 0
+        check(pc.returncode == p.returncode
+              and csv_count(rows, "total", "rows_identical",
+                            want) == 1
+              and csv_count(rows, "total",
+                            "rows_identical_unknown",
+                            unknown) == 1,
+              f"v9 {label} csv parity: rc={pc.returncode} "
+              f"rows_identical={got.get('rows_identical')}")
+        return p, got, rows
+
+    def meta(name, rule="no_action"):
+        return f"{name.encode().hex()}|{rule}|no_action|simple"
+
+    base_cols = [(b"id", "int notnull"),
+                 (b"v", "varchar(20)")]
+    base_spec = (base_cols, [b"id"], [])
+    note_spec = (base_cols + [(b"note", "varchar(20)")],
+                 [b"id"], [])
+    memo_spec = (base_cols + [(b"memo", "varchar(20)")],
+                 [b"id"], [])
+    sha_x = hashlib.sha256(b"x").hexdigest()
+    sha_y = hashlib.sha256(b"y").hexdigest()
+    def_spec = (base_cols + [(
+        b"note",
+        f"varchar(20) default=string:sha256:{sha_x}")],
+        [b"id"], [])
+    empty_spec = ([(b"id", "int notnull")], [b"id"], [])
+    rows_base = {b"g": [{b"id": N("1"), b"v": S("x")}]}
+    rows_note = {b"g": [{b"id": N("1"), b"v": S("x"),
+                          b"note": S("hello")}]}
+    rows_memo = {b"g": [{b"id": N("1"), b"v": S("x"),
+                          b"memo": S("hello")}]}
+    rows_def = {b"g": [{b"id": N("1"), b"v": S("x"),
+                         b"note": DEFAULT}]}
+    base = emit(rows_base, {b"g": base_spec})
+
+    # ---- false: table/column added or removed ----
+    # Each leaves added/deleted/changed at 0 (common
+    # columns match), so the shape change alone flips
+    # rows_identical to false; exit stays 1.
+    false_cases = [
+        ("drop populated note",
+         emit(rows_note, {b"g": note_spec}), base,
+         {"columns_removed": [{"db": "synthetic",
+                               "table": "g",
+                               "column": "note"}],
+          "columns_added": []}),
+        ("add DEFAULT column", base,
+         emit(rows_def, {b"g": def_spec}),
+         {"columns_added": [{"db": "synthetic",
+                             "table": "g",
+                             "column": "note"}],
+          "columns_removed": []}),
+        ("rename column note->memo",
+         emit(rows_note, {b"g": note_spec}),
+         emit(rows_memo, {b"g": memo_spec}),
+         {"columns_added": [{"db": "synthetic",
+                             "table": "g",
+                             "column": "memo"}],
+          "columns_removed": [{"db": "synthetic",
+                               "table": "g",
+                               "column": "note"}]}),
+        ("empty table added", base,
+         emit(rows_base, {b"g": base_spec,
+                          b"e": empty_spec}),
+         {"tables_added": [{"db": "synthetic",
+                            "table": "e"}],
+          "tables_removed": []}),
+        ("empty table dropped",
+         emit(rows_base, {b"g": base_spec,
+                          b"e": empty_spec}), base,
+         {"tables_removed": [{"db": "synthetic",
+                              "table": "e"}],
+          "tables_added": []}),
+        ("empty table renamed e->f",
+         emit(rows_base, {b"g": base_spec,
+                          b"e": empty_spec}),
+         emit(rows_base, {b"g": base_spec,
+                          b"f": empty_spec}),
+         {"tables_added": [{"db": "synthetic",
+                            "table": "f"}],
+          "tables_removed": [{"db": "synthetic",
+                              "table": "e"}]}),
+        ("column added to empty table",
+         emit({b"g": []}, {b"g": base_spec}),
+         emit({b"g": []}, {b"g": note_spec}),
+         {"columns_added": [{"db": "synthetic",
+                             "table": "g",
+                             "column": "note"}]}),
+    ]
+    for label, old, new, expect in false_cases:
+        p, got, _rows = pair(old, new, label)
+        tot = got["totals"]
+        check(p.returncode == 1
+              and got["rows_identical"] is False
+              and got["identical"] is False
+              and tot["added"] + tot["deleted"]
+              + tot["changed"] == 0
+              and all(got["schema"][k] == v
+                      for k, v in expect.items()),
+              f"v9 false {label}: rows_identical="
+              f"{got.get('rows_identical')} tot={tot} "
+              f"schema={got.get('schema')}")
+    print("ok v9 rows_identical=false on table/column "
+          "add/remove (drop populated note, add DEFAULT "
+          "column, rename column, empty table "
+          "added/dropped/renamed, column on empty table; "
+          "0 row diffs, exit 1, JSON+CSV+oracle)")
+
+    # skipped table with equal receipt counts would be
+    # null alone; a dropped column (or added empty
+    # table) beside it is false, not null
+    log_spec = ([(b"m", "varchar(20)")], [], [])
+    log_rows = [{b"m": S("a")}, {b"m": S("b")}]
+    log_rows2 = [{b"m": S("a")}, {b"m": S("c")}]
+    p, got, _rows = pair(
+        emit({b"g": rows_note[b"g"], b"log": log_rows},
+             {b"g": note_spec, b"log": log_spec}),
+        emit({b"g": rows_base[b"g"], b"log": log_rows2},
+             {b"g": base_spec, b"log": log_spec}),
+        "skipped equal + drop note")
+    check(p.returncode == 1
+          and got["rows_identical"] is False
+          and got["skipped_tables"][0]["row_counts_differ"]
+              is False,
+          f"v9 skipped equal + drop note: {got}")
+    p, got, _rows = pair(
+        emit({b"g": rows_base[b"g"], b"log": log_rows},
+             {b"g": base_spec, b"log": log_spec}),
+        emit({b"g": rows_base[b"g"], b"log": log_rows2},
+             {b"g": base_spec, b"log": log_spec,
+              b"e": empty_spec}),
+        "skipped equal + empty table added")
+    check(p.returncode == 1
+          and got["rows_identical"] is False
+          and got["skipped_tables"][0]["row_counts_differ"]
+              is False,
+          f"v9 skipped equal + empty table: {got}")
+    print("ok v9 skipped equal counts + dropped column "
+          "or added empty table = false, not null "
+          "(JSON+CSV unknown=0)")
+
+    # ---- kept true: schema-only changes, equal rows ----
+    parent = ([(b"id", "int notnull")], [b"id"], [])
+    child_cols = [(b"id", "int notnull"), (b"pid", "int"),
+                  (b"v", "int")]
+    fk_snap = {b"p": [{b"id": N("1")}],
+               b"c2": [{b"id": N("1"), b"pid": N("9"),
+                        b"v": N("5")}]}
+
+    def fk_child(name, rule="no_action", idx_col=None):
+        groups = [{"meta": meta(name, rule),
+                   "pairs": [(b"pid", b"p", b"id")]}]
+        idx = [f"index:{name.encode().hex()}:"
+               f"{idx_col.hex()}"] if idx_col else []
+        return (child_cols, [b"id"], groups, idx)
+
+    def uq_spec(name):
+        return (base_cols, [b"id"], [],
+                [f"unique:{name.encode().hex()}:"
+                 f"{b'v'.hex()}"])
+
+    def_note_x = (base_cols + [(
+        b"note",
+        f"varchar(20) default=string:sha256:{sha_x}")],
+        [b"id"], [])
+    def_note_y = (base_cols + [(
+        b"note",
+        f"varchar(20) default=string:sha256:{sha_y}")],
+        [b"id"], [])
+    check_spec = (base_cols, [b"id"], [], [],
+                  "engine=innodb,check_constraints")
+    skip_lines = [
+        f"!skip\t{DB.hex()}\t{b'v1'.hex()}\tview",
+        f"!skip\t{DB.hex()}\t{b'tr1'.hex()}\ttrigger"]
+    true_cases = [
+        ("renamed unique key/index",
+         emit(rows_base, {b"g": uq_spec("uq_old")}),
+         emit(rows_base, {b"g": uq_spec("uq_new")})),
+        ("renamed FK",
+         emit(fk_snap, {b"p": parent,
+                        b"c2": fk_child("fk_old")}),
+         emit(fk_snap, {b"p": parent,
+                        b"c2": fk_child("fk_new")})),
+        ("primary key changed",
+         emit({b"g": [{b"id": N("1"), b"v": N("2")}]},
+              {b"g": ([(b"id", "int notnull"),
+                       (b"v", "int notnull")],
+                      [b"id"], [])}),
+         emit({b"g": [{b"id": N("1"), b"v": N("2")}]},
+              {b"g": ([(b"id", "int notnull"),
+                       (b"v", "int notnull")],
+                      [b"v"], [])})),
+        ("type change, equal values", base,
+         emit(rows_base,
+              {b"g": ([(b"id", "int notnull"),
+                       (b"v", "varchar(30)")],
+                      [b"id"], [])})),
+        ("default change, equal values",
+         emit(rows_note, {b"g": def_note_x}),
+         emit(rows_note, {b"g": def_note_y})),
+        ("CHECK presence added", base,
+         emit(rows_base, {b"g": check_spec})),
+        ("view+trigger skipped items added", base,
+         emit(rows_base, {b"g": base_spec},
+              extra_lines=skip_lines)),
+    ]
+    for label, old, new in true_cases:
+        p, got, _rows = pair(old, new, label)
+        tot = got["totals"]
+        check(p.returncode == 1
+              and got["rows_identical"] is True
+              and got["identical"] is False
+              and tot["added"] + tot["deleted"]
+              + tot["changed"] == 0
+              and got["schema"]["tables_added"] == []
+              and got["schema"]["tables_removed"] == []
+              and got["schema"]["columns_added"] == []
+              and got["schema"]["columns_removed"] == [],
+              f"v9 true {label}: rows_identical="
+              f"{got.get('rows_identical')} tot={tot} "
+              f"schema={got.get('schema')}")
+    print("ok v9 rows_identical=true kept (renamed "
+          "key/index/FK, PK changed, type/default change "
+          "equal values, CHECK added, view+trigger "
+          "skipped; exit 1, JSON+CSV+oracle)")
+
+    # ---- (a) FK rename + rule: index still follows ----
+    p, got, rows = pair(
+        emit(fk_snap, {b"p": parent, b"c2": fk_child(
+            "c2_ibfk_1", idx_col=b"pid")}),
+        emit(fk_snap, {b"p": parent, b"c2": fk_child(
+            "c2_ibfk_3", rule="cascade", idx_col=b"pid")}),
+        "fk rename+cascade follows")
+    sch = got["schema"]
+    check(p.returncode == 1
+          and got["rows_identical"] is True
+          and sch["foreign_keys_renamed"] == []
+          and [(e["constraint_old"], e["constraint_new"])
+               for e in sch["foreign_key_meta_changed"]]
+              == [("c2_ibfk_1", "c2_ibfk_3")]
+          and len(sch["indexes_renamed"]) == 1
+          and sch["indexes_renamed"][0]
+              ["follows_foreign_key"] == "c2_ibfk_3"
+          and csv_count(rows, "schema_fk_meta_changed",
+                        "c2_ibfk_1->c2_ibfk_3", 1) == 1
+          and csv_count(rows, "schema_fk_renamed") == 0
+          and csv_count(
+              rows,
+              "schema_index_renamed_follows_foreign_key",
+              "c2_ibfk_3", 1) == 1,
+          f"v9 fk rename+cascade follows: {sch}")
+    # composite FK rename + rule follows the same way
+    comp_parent = ([(b"a", "int notnull"),
+                    (b"b", "int notnull")], [b"a", b"b"], [])
+    comp_cols = [(b"id", "int notnull"), (b"x", "int"),
+                 (b"y", "int")]
+    comp_snap = {b"p": [{b"a": N("1"), b"b": N("2")}],
+                 b"c2": [{b"id": N("1"), b"x": N("1"),
+                          b"y": N("2")}]}
+
+    def comp_child(name, rule="no_action"):
+        groups = [{"meta": meta(name, rule),
+                   "pairs": [(b"x", b"p", b"a"),
+                             (b"y", b"p", b"b")]}]
+        idx = [f"index:{name.encode().hex()}:"
+               f"{b'x'.hex()},{b'y'.hex()}"]
+        return (comp_cols, [b"id"], groups, idx)
+
+    p, got, rows = pair(
+        emit(comp_snap, {b"p": comp_parent,
+                         b"c2": comp_child("fk_old")}),
+        emit(comp_snap, {b"p": comp_parent,
+                         b"c2": comp_child(
+                             "fk_new", rule="cascade")}),
+        "composite fk rename+cascade follows")
+    sch = got["schema"]
+    check(p.returncode == 1
+          and got["rows_identical"] is True
+          and sch["composite_foreign_keys_renamed"] == []
+          and [(e["constraint_old"], e["constraint_new"])
+               for e in
+               sch["composite_foreign_key_meta_changed"]]
+              == [("fk_old", "fk_new")]
+          and len(sch["indexes_renamed"]) == 1
+          and sch["indexes_renamed"][0]
+              ["follows_foreign_key"] == "fk_new"
+          and csv_count(
+              rows, "schema_composite_fk_meta_changed",
+              "fk_old->fk_new", 1) == 1
+          and csv_count(
+              rows,
+              "schema_index_renamed_follows_foreign_key",
+              "fk_new", 1) == 1,
+          f"v9 composite rename+cascade follows: {sch}")
+    print("ok v9 FK rename+ON DELETE CASCADE: backing "
+          "index follows_foreign_key set (single + "
+          "composite, meta-changed naming both, "
+          "rows_identical=true, JSON+CSV+oracle)")
+    # negative: rename+rule but index columns differ
+    p, got, rows = pair(
+        emit(fk_snap, {b"p": parent, b"c2": fk_child(
+            "c2_ibfk_1", idx_col=b"v")}),
+        emit(fk_snap, {b"p": parent, b"c2": fk_child(
+            "c2_ibfk_3", rule="cascade", idx_col=b"v")}),
+        "fk rename+cascade follows negative")
+    sch = got["schema"]
+    check(len(sch["foreign_key_meta_changed"]) == 1
+          and len(sch["indexes_renamed"]) == 1
+          and sch["indexes_renamed"][0]
+              ["follows_foreign_key"] is None
+          and csv_count(
+              rows,
+              "schema_index_renamed_follows_foreign_key")
+              == 0,
+          f"v9 follows negative columns: {sch}")
+    print("ok v9 follows negative (rename+rule, index "
+          "columns differ -> follows_foreign_key=null)")
+
+    # ---- (b) README/help wording ----
+    with open(os.path.join(HERE, "README.md")) as f:
+        readme = " ".join(
+            f.read().replace("**", "").split())
+    check("false as soon as any table or column is "
+          "added or removed" in readme
+          and "renamed column" in readme
+          and "removed+added" in readme
+          and "columns common to both" in readme
+          and "--skip-triggers" in readme
+          and "--ignore-table" in readme
+          and "name plus a rule" in readme,
+          "v9 README rows_identical/workaround wording")
+    p = run_delta(["--help"], tmp)
+    check(p.returncode == 0
+          and "false as soon as any table or column is "
+          "added or removed" in p.stdout
+          and "name plus rule" in p.stdout
+          and "columns common to both schemas"
+              in p.stdout,
+          "v9 help wording")
+    print("ok v9 README/help: one-sentence "
+          "rows_identical rule, common-column scope, "
+          "--skip-triggers/--ignore-table workaround")
 
 
 def mask_integration(tmp):

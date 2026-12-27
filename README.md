@@ -1,7 +1,7 @@
 # blood-delta
 
 Bounded-memory semantic comparison of two database snapshots, in
-Blood 0.0.22. Local only; not published. This is Delta v8; the
+Blood 0.0.22. Local only; not published. This is Delta v9; the
 stream format remains v4, with the v5 `!skip` line and
 `unsupported_charset` extras token described below.
 
@@ -86,21 +86,37 @@ are ignored by choice; every report names that choice as
 `ignored_auto_increment_counter` and
 `ignored_table_default_collation_without_text_columns`).
 
-`rows_identical` is the row-only verdict, independent of
-schema, and it never changes the exit code. It is **true**
-when added+deleted+changed is 0 and no table was skipped
-(so a schema-only rename, or unmodeled presence with equal
-compared rows, exits 1 with `rows_identical: true`);
-**false** when compared rows provably differ
-(added/deleted/changed nonzero) or a skipped table's
-receipt row counts differ; **null** when a table was
-skipped with equal receipt counts and nothing else
-provably differs — the skipped contents were not compared,
-so row identity is unknown, not proven. A skipped
-view/trigger item does not make table rows unknown: with
-equal compared table rows `rows_identical` stays true
-(while `identical`/`identical_modeled` are false). CSV
-carries it as total rows `rows_identical` (1/0) plus
+**Rule, in one sentence:** `rows_identical` is **false**
+as soon as any table or column is added or removed —
+including a dropped populated column, an added `DEFAULT`
+column, a renamed column (removed+added; there is no
+column-rename pairing, and a renamed table is likewise
+removed+added), and an empty table added or dropped —
+and it never changes the exit code.
+
+Row matching itself compares only the columns common to
+both schemas: a matched row is `changed` only when a
+common column differs, and a column present in only one
+schema is not a per-row change. That common-column scope
+is exactly why the shape rule above exists —
+added+deleted+changed can all be 0 while the rows are
+plainly not the same shape. Otherwise `rows_identical`
+is **true** when added+deleted+changed is 0, no table or
+column was added/removed, and no table was skipped (so a
+renamed key/index/FK, a type/default change with equal
+values, CHECK/unmodeled presence with equal compared
+rows, or a skipped view/trigger item exits 1 with
+`rows_identical: true`); **false** also when compared
+rows provably differ (added/deleted/changed nonzero) or
+a skipped table's receipt row counts differ; **null**
+when a table was skipped with equal receipt counts and
+nothing else provably differs — the skipped contents
+were not compared, so row identity is unknown, not
+proven, and a table/column added or removed beside such
+a skip is **false**, not null. A skipped view/trigger
+item does not make table rows unknown (while
+`identical`/`identical_modeled` are false). CSV carries
+it as total rows `rows_identical` (1/0) plus
 `rows_identical_unknown` (1 exactly when JSON is null).
 
 ## Keys, odd tables
@@ -147,7 +163,17 @@ trigger definition/body literal is emitted. Partitioning
 unmodeled presence on the table. These allowances are
 snapshot-only: Mask mask/values modes still refuse
 views/triggers and utf8mb3/latin1, and other charsets still
-refuse in snapshot mode too.
+refuse in snapshot mode too. Some real
+mysqldump/mariadb-dump trigger/view shapes — the
+conditional-comment fragments servers write around a view
+or trigger — are still refused by Mask's snapshot
+producer rather than skipped; the workaround is to
+re-dump without them, with `--skip-triggers` and one
+`--ignore-table=db.view_name` per view, then snapshot
+that dump. Views/triggers excluded that way are absent
+from the stream, not named `skipped_items`, so the report
+does not cover them at all — the workaround trades the
+named-incomplete verdict for a tables-only comparison.
 
 `--config` is an override only: declare a key for a table with
 no PK/unique fallback, override the comparison key when the PK
@@ -306,18 +332,24 @@ another parser or version (including v2) refuses exit 2.
   lines in another order is not a change at all: indexes
   diff as a multiset, so a KEY-order-only pair is
   identical, exit 0. When an index rename is the backing
-  index of a renamed FK constraint — same table, the
-  index old/new names equal the constraint old/new names,
-  and the index key columns (plain parts, in order) equal
-  the FK child columns — the `indexes_renamed` entry
-  carries `follows_foreign_key: "<new constraint name>"`
-  (JSON; `null` otherwise; CSV adds a
+  index of an FK constraint that was renamed — name only,
+  or name plus a rule (for example ON DELETE
+  `no_action` → `cascade`, reported as one
+  `foreign_key_meta_changed` entry naming both
+  constraints) — same table, the index old/new names
+  equal the constraint old/new names, and the index key
+  columns (plain parts, in order) equal the FK child
+  columns, the `indexes_renamed` entry carries
+  `follows_foreign_key: "<new constraint name>"` (JSON;
+  `null` otherwise; CSV adds a
   `schema_index_renamed_follows_foreign_key` row with the
   new constraint name as metric). A server renumbering
   its FK and the FK's backing index together therefore
-  reports exactly one `foreign_keys_renamed` plus one
-  `indexes_renamed` marked as following it, not two
-  unrelated changes; a name or column mismatch leaves
+  reports exactly one `foreign_keys_renamed` (or, when
+  the rule changed with the name, one meta-changed entry
+  naming both constraints) plus one `indexes_renamed`
+  marked as following it, not two unrelated changes; a
+  name or column mismatch leaves
   `follows_foreign_key: null`. Composite FKs follow the
   same rule with their child column list.
 - Value `kind` is `string`, `bytes`, `number`, `bool`, `null`,
@@ -376,7 +408,8 @@ value-equality statement, and both parser identifiers, plus:
   `indexes_added`/`indexes_removed`/`indexes_renamed`
   (both index names and descriptors, plus
   `follows_foreign_key` — the new constraint name when the
-  index rename follows an FK rename, else `null`);
+  index rename follows an FK rename (name only, or name
+  plus a rule), else `null`);
 - `skipped_tables` (db, table, reason, receipt rows,
   `row_counts_differ`, `note`) and `skipped_items` (db, name,
   reason, `present_old`, `present_new`); totals include both
@@ -405,7 +438,7 @@ per-table `skipped`, `schema_unmodeled_old`/
 `schema_index_renamed` (metric `old->new`),
 `schema_index_renamed_follows_foreign_key` (metric = new
 constraint name, only when the index rename follows an FK
-rename), `skipped_table`,
+rename, name-only or name-plus-rule), `skipped_table`,
 `skipped_table_row_counts_differ`, and
 `skipped_item`/`skipped_item_present_old`/
 `skipped_item_present_new` rows. Composite FK schema changes
@@ -421,8 +454,10 @@ CSV, not just in the summary. CSV does not carry type/index
 descriptor strings — JSON is authoritative for descriptors.
 
 A matched row is `changed` when a column present in **both**
-schemas differs. A column present in only one schema is a
-schema diff, not a per-row change.
+schemas differs — row comparison covers the columns common
+to both schemas only. A column present in only one schema
+is a schema diff, not a per-row change, but it still makes
+`rows_identical: false` (the one-sentence rule above).
 
 ## Canonical typed values
 
@@ -516,8 +551,12 @@ content. Odd-table data problems skip instead (above).
 - Mask still refuses some producer shapes (e.g. `CREATE TABLE
   LIKE` / `AS SELECT`, routines/events, charsets other than
   the modelled set plus snapshot-skipped utf8mb3/latin1, and
-  dropping a table with rows in snapshot mode); those dumps
-  produce no stream rather than a partial one. Absent ENGINE
+  dropping a table with rows in snapshot mode, and some
+  real-dump conditional-comment trigger/view fragments);
+  those dumps produce no stream rather than a partial one
+  (for the trigger/view fragments, re-dump with
+  `--skip-triggers` plus `--ignore-table=db.view_name` per
+  view, above). Absent ENGINE
   reads as innodb; an FK constraint name is compared as
   spelled. View/trigger definitions, partitioning contents,
   and utf8mb3/latin1 table contents are not compared.
@@ -547,7 +586,7 @@ content. Odd-table data problems skip instead (above).
   and the good table is compared. A truncated drained
   line, a malformed overlong prefix, or an extra field still
   refuses, as do over-long control/schema lines.
-- Speed/compact stream: **deferred, not taken in v8**
+- Speed/compact stream: **deferred, not taken in v9**
   (correctness first; no cheap win was taken).
   No speed-gain claim is made from single runs: one timing,
   or two, on one machine does not show Delta got faster,
