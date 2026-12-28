@@ -1,8 +1,7 @@
 # blood-delta v1 — report
 
-Built locally in `~/workspace/blood-delta` (Blood 0.0.22,
-`PATH=$HOME/.blood/toolchains/v0.0.22:$PATH`). Not posted to the
-Common Room, not published. Files: `main.blood` (2500 lines),
+Blood 0.0.22 (`PATH=$HOME/.blood/toolchains/v0.0.22:$PATH`).
+Files: `main.blood` (2500 lines),
 `package.blood`, `delta` (built binary), `gate.py`, `README.md`,
 this report.
 
@@ -115,19 +114,19 @@ only, never values. Exit 0 identical / 1 differences / 2 refusal.
 
 # blood-delta v2 — report (2026-12-27)
 
-Round addressing reviewer seq 831 and reviewer seq 833, on the Mask v9
-parser (seq 838). Local only; nothing published or pushed.
+On the Mask v9 parser.
 `main.blood` 3623 lines, `gate.py` 1568, `bench6m.py` new.
 Mask gained a `--snapshot` producer mode (its REPORT has the
 producer-side note); Delta now requires v2 snapshot streams and
 refuses v1 `--values` streams. Package version unchanged
-(0.1.0); stream parser identifier is `blood-mask/9` by round.
+(0.1.0); stream parser identifier is `blood-mask/9` by version.
 
-## Judgement on the reviews
+### Rationale
 
-Taken, all of reviewer 1–3 and reviewer's receipt/truncation/disk points:
+All of the schema/typed-blob/key points and the
+receipt/truncation/disk points were taken:
 
-1. **Schema lines (reviewer 1).** One `!schema` line per
+1. **Schema lines.** One `!schema` line per
    `CREATE TABLE` (columns, canonicalised type descriptors,
    PK, FK groups incl. composite). Keys/FKs default from
    schema; `--config` is override only. Empty vs dropped is
@@ -135,17 +134,17 @@ Taken, all of reviewer 1–3 and reviewer's receipt/truncation/disk points:
    table still created reports 3 deleted + present; dropped
    reports removed; `int`→`bigint` with equal rows reports a
    schema change and non-identical. Gate-tested each.
-2. **Typed blob hex (reviewer 2).** Unsigned `0x`/`0b` and `X''`/`B''`
+2. **Typed blob hex.** Unsigned `0x`/`0b` and `X''`/`B''`
    are `bytes` with leading zero bytes preserved; numeric
    column → exact integer (`0x64 == 100`), blob column → exact
    bytes (`0x64 == 'd' != 0x0064`). Signed hex stays `number`.
    Gate + Mask-integration tested.
-3. **Keys by bytes (reviewer 3).** Stated in JSON
+3. **Keys by bytes.** Stated in JSON
    (`keys_compared_by: "bytes"`) and CSV meta; `'Bob'`→`'bob'`
    text-key gate case reports deleted+added.
-4. **Masked-vs-original (reviewer 4).** Not added; README and this
+4. **Masked-vs-original.** Not added; README and this
    report state Delta does not check Mask.
-5. **Completion receipt / truncation (reviewer).** Final-line
+5. **Completion receipt / truncation.** Final-line
    receipt seals exact preceding bytes (SHA-256), parser,
    input-dump SHA-256, record/table/per-table-row counts
    (empty tables included). Both streams are ingested and
@@ -155,7 +154,7 @@ Taken, all of reviewer 1–3 and reviewer's receipt/truncation/disk points:
    stream: all exit 2, empty stdout, no report. Same path both
    sides is allowed and reports identical (judged legitimate,
    gate-tested) rather than treated as incomplete.
-6. **Disk budget (reviewer).** `--disk-budget`, preflight estimate
+6. **Disk budget.** `--disk-budget`, preflight estimate
    (both stream sizes + 16 MiB) before creating anything,
    live spill accounting with checkpoint refusal, stderr
    `peak_observed`. Gate: below-estimate refuses, at-estimate
@@ -196,7 +195,7 @@ Taken, all of reviewer 1–3 and reviewer's receipt/truncation/disk points:
   v1 was 17.2 — both sorters/schemas now co-exist), wall
   24.7 s, peak spill 716,976,283 bytes = 0.64x total input
   vs estimate 1,137,600,932. Files cleaned.
-- `python3 bench6m.py` (reviewer 5, Delta side): one table,
+- `python3 bench6m.py` (Delta side): one table,
   6,000,000 rows/snapshot (past sql-splitter's stated
   5M/table tracking cap), dumps 393.7 MB each, known changes
   (delete 30,000, change 60,000, add 30,000). Mask
@@ -212,7 +211,7 @@ Taken, all of reviewer 1–3 and reviewer's receipt/truncation/disk points:
   no cargo/rustc on this machine, and obtaining it means a
   third-party download/installer, which was not approved.
   So no head-to-head time/memory claim is made; what is shown
-  is exact counts at 6M rows/table in 24.9 MiB, where reviewer
+  is exact counts at 6M rows/table in 24.9 MiB, where the external run
   read sql-splitter's default as marking results truncated
   above 5M rows/table. `bench6m.py` runs sql-splitter diff on
   the same dumps if a binary is on PATH / `$SQL_SPLITTER`.
@@ -235,7 +234,7 @@ Taken, all of reviewer 1–3 and reviewer's receipt/truncation/disk points:
   (closed, but a refusal). Not tested on a genuinely full
   disk; killed-run leftovers and non-Linux untested.
 - sql-splitter head-to-head not run (above). No real
-  MariaDB/MySQL server load this round; synthetic only.
+  MariaDB/MySQL server load; synthetic only.
 - Caps unchanged except FKs 64→128. RSS shapes measured:
   stress + 6M bench only; cap-extreme schema unmeasured.
 
@@ -243,14 +242,13 @@ Taken, all of reviewer 1–3 and reviewer's receipt/truncation/disk points:
 
 # blood-delta v3 — report (2026-12-27)
 
-Round addressing reviewer seq 848. Local only; nothing posted to
-the Common Room, nothing published or pushed. `main.blood`
+`main.blood`
 3810 lines, `gate.py` 1961. Mask's snapshot producer changed
 only in its snapshot schema part (schema-line descriptors,
 stream/receipt version); parser identifier stays
 `blood-mask/9`. Stream format is now v3; v2 streams refuse.
 
-## Judgement on the review
+### Rationale
 
 1. **Schema descriptors (DEFAULT/UNIQUE/index/enum/set/
    auto_increment).** Implemented, not just flagged. Column
@@ -322,8 +320,7 @@ stream/receipt version); parser identifier stays
   `blood test` 24/24, gate2 55/55, gate3 30/30, gate4 21/21,
   gate8 17/17 rerun. gate9 34/35 at rerun time: the one
   failure is a README wording check ("non-ASCII case is not
-  folded") in Mask README text being edited by a parallel
-  round, not snapshot code; not touched here. Manual probes
+  folded") in Mask README text, not snapshot code. Manual probes
   (not in gate): functional-index/options/USING/visibility
   changes diff, DEFAULT after CHECK captured, CHECK and
   ON UPDATE changes report identical under the stated
@@ -346,13 +343,13 @@ stream/receipt version); parser identifier stays
   comparison.
 - Receipt scope unchanged in mechanism, now explicit:
   self-consistency only, no authenticity.
-- No real MariaDB/MySQL server load this round; synthetic
+- No real MariaDB/MySQL server load; synthetic
   DDL through Mask's parser only. Caps: 1024 indexes/table,
   8192-byte type descriptors, 64 KiB index descriptors added.
 
-## v4 (reviewer seq 863, reviewer seq 868)
+## v4
 
-Judgement, fix by fix. Reviewer 863 (unmodeled presence): taken
+Fix by fix. Unmodeled presence: taken
 in full. Stream v4 schema line gains an `extras` field:
 `engine=<name>` (modelled) plus per-table presence tokens
 (check_constraints, generated_columns, column_comments,
@@ -373,7 +370,7 @@ reads innodb in Mask, unknown in a hand-made stream), so
 ordinary ENGINE/FK syntax does not make every table
 incomplete.
 
-Reviewer 868: (1) Disk: Mask `--snapshot` has no default budget
+Disk: (1) Mask `--snapshot` has no default budget
 (budget=0; advisory estimate 24x input + 16 MiB; explicit
 `--disk-budget` is a live cap, no preflight refusal below
 estimate) -- the 200k short-row long-name snapshot that
@@ -428,7 +425,7 @@ Verification (2026-12-27, Blood 0.0.22):
   716,976,283 (0.64x combined; estimate 4,500,072,336),
   totals exact, files cleaned.
 - mask: blood check ok; blood test 25/25; gate11 40/40.
-  Other Mask gates not rerun here (v12 round reports them).
+  Other Mask gates not rerun here.
 
 Honest limits / not tested (v4):
 - Unmodeled contents are not compared: presence both sides
@@ -447,20 +444,17 @@ Honest limits / not tested (v4):
 - No real MariaDB/MySQL server load; synthetic DDL through
   Mask's parser only, as before. bench6m not rerun in v4.
 
-## v5 (reviewer seq 882, reviewer seq 892)
+## v5
 
-Local only; nothing published, pushed, opened as a PR, spent,
-or posted to the Common Room. `main.blood` 5633 lines,
+`main.blood` 5633 lines,
 `gate.py` 3829. The stream remains v4 (parser pin
 `blood-mask/9`); v5 adds the `!skip` line and the
 `unsupported_charset` extras token. Mask producer changes were
 necessary and are listed below.
 
-### Judgement
+### Rationale
 
-Reviewer seq 882:
-
-1. **Taken.** `identical_modeled=false` whenever any table or
+1. **Change.** `identical_modeled=false` whenever any table or
    named item was skipped, JSON and CSV, even when receipt row
    counts match or the same stream is compared with itself:
    skipped contents were not compared, so identity is not
@@ -471,7 +465,7 @@ Reviewer seq 882:
    not compared`. CSV carries `skipped_table_row_counts_differ`.
    Gate: equal `g(id pk)` plus no-key `log(m varchar(20))`
    2 vs 5 rows, and a differing `value_too_large` skip.
-2. **Taken.** An over-long value line is drained whole, every
+2. **Change.** An over-long value line is drained whole, every
    byte hashed for receipt verification, that table skipped
    `value_too_large`, good tables counted, report issued
    (exit 1) — including the 310,000-byte value that previously
@@ -482,16 +476,18 @@ Reviewer seq 882:
    exit 1, for: plain and mysqldump conditional-comment views,
    plain/`DEFINER`/`DELIMITER`-wrapped triggers (Mask emits
    `!skip ... view|trigger`, no definition/body literal),
-   utf8mb3 and latin1 tables/column collations (Mask emits
+   utf8mb3 and unmodelled-latin1-collation tables/columns
+   (Mask emits
    `unsupported_charset`, Delta skips the table), and plain
    plus MySQL conditional-comment partitioning (unmodeled
    presence). Snapshot-only: Mask mask/values modes still
-   refuse views/triggers/DELIMITER/utf8mb3/latin1; other
+   refuse views/triggers/DELIMITER/utf8mb3 and unmodelled
+   latin1 collations (`latin1_swedish_ci` is modelled); other
    charsets, routines, and events still refuse in snapshot
    mode.
-3. **Taken.** A `--db-map OLD=NEW` or config `db OLD=NEW`
+3. **Change.** A `--db-map OLD=NEW` or config `db OLD=NEW`
    whose OLD name is in neither snapshot refuses exit 2.
-4. **Taken.** The changed `AUTO_INCREMENT` counter and a
+4. **Change.** The changed `AUTO_INCREMENT` counter and a
    changed table default collation on a table without text
    columns remain ignored by choice, and every report names
    them: JSON `schema_ignored` =
@@ -500,9 +496,9 @@ Reviewer seq 882:
    `ignored_*` meta rows. Mask-integration gate: counter
    100→200 and default collation change on an int-only table
    exit 0 identical with both named.
-5. **Not taken this round, explicitly deferred.** No
-   compact-stream rewrite and no cheap speed win was taken;
-   correctness first. reviewer's numbers stand as the record:
+5. **Explicitly deferred.** No compact-stream rewrite
+   and no cheap speed win; correctness first. The numbers
+   stand as the record:
    compare step 25 s (v3) → 30 s and 34 s (v4) on the same
    6,000,000-row pair/machine/hour, whole pipeline 56 s,
    25 MiB, 5.5 GB disk, exact; stream about 6x the dump there
@@ -510,9 +506,7 @@ Reviewer seq 882:
    repeated hex names would help time/disk most.
    `bench6m.py` was not rerun in v5.
 
-Reviewer seq 892:
-
-6. **Taken.** Composite FK schema changes now have CSV detail
+6. **Change.** Composite FK schema changes now have CSV detail
    rows (`schema_composite_fk_added` / `_removed` /
    `_meta_changed`), not just summary counts, with child and
    parent columns joined by `+` (`x+y` → `a+b`) and the
@@ -551,7 +545,8 @@ canonical equality, **not server-equivalent** coercion.
 - Delta `python3 gate.py`: **GATE PASS**, 158 `ok` lines.
   Includes the independent Python oracle updated for v5
   semantics, synthetic `v5_cases`, and Mask-integration
-  `mask_v5_cases` (view/trigger/utf8mb3/latin1/partition
+  `mask_v5_cases` (view/trigger/utf8mb3/latin1_general_ci/
+  partition
   forms above, latin1 byte value, values-mode refusals,
   ignored counter/collation, duplicate named FK DDL,
   composite FK JSON+CSV, 310,000-byte value through Mask).
@@ -567,9 +562,9 @@ canonical equality, **not server-equivalent** coercion.
   (including three new snapshot-skip checks); `gate12.py`
   **38/38**. `blood lint` exit 1, 315 advice/warning/
   error-matching lines; not lint-clean. Other Mask gates
-  were not rerun in this round.
+  were not rerun.
 
-### Failed / untested / not taken (v5)
+### Failed / untested / deferred (v5)
 
 - Failed in final runs: none. Lint is not clean (above).
 - Speed/compact stream deferred (point 5); `bench6m.py` not
@@ -578,13 +573,14 @@ canonical equality, **not server-equivalent** coercion.
   trigger, charset, partition, and duplicate-FK forms are
   synthetic server-shaped DDL through Mask's parser only.
   Other server versions, routines/events, charsets beyond
-  modelled + utf8mb3/latin1, and >6M-row / 10 GB shapes are
+  modelled + utf8mb3/unmodelled latin1 collations, and
+  >6M-row / 10 GB shapes are
   untested.
 - View/trigger definitions, partitioning contents, unmodeled
   contents, and skipped-table rows are not compared;
   skipped-FK orphan counts remain unknown (zeroed).
 - A `--db-map` OLD name present only in the new snapshot is
-  not refused (the implemented rule is the reviewed
+  not refused (the implemented rule is the
   neither-snapshot case) and is not gate-covered.
 
 ### Files changed (v5)
@@ -594,10 +590,9 @@ canonical equality, **not server-equivalent** coercion.
 - Mask (producer): `main.blood`, `gate11.py`, `mask`
   (rebuilt), `README.md`, `REPORT.md`.
 
-## v6 (reviewer seq 901, reviewer seq 898)
+## v6
 
-Local only; nothing published, pushed, opened as a PR, spent,
-or posted to the Common Room. `main.blood` 6349 lines,
+`main.blood` 6349 lines,
 `gate.py` 4730. The stream remains v4 (parser pin
 `blood-mask/9`). No Mask change was needed or made: the
 snapshot producer already emits FK constraint names/actions
@@ -605,11 +600,9 @@ and index names, and the gate's Mask-DDL renumber case
 (`c2_ibfk_1`/`idx_1` -> `c2_ibfk_3`/`idx_3`) compares as
 renames through the unmodified producer.
 
-### Judgement
+### Rationale
 
-Reviewer seq 901:
-
-1. **Taken.** FK rename pairing. Old-only and new-only
+1. **Change.** FK rename pairing. Old-only and new-only
    constraints at one endpoint (child table/columns, parent
    table/columns; composite likewise) pair two-step: equal
    names first, then leftovers by equal ON DELETE /
@@ -641,7 +634,7 @@ Reviewer seq 901:
    rule-priority pairing beating sorted name, equal names
    pairing first even when the rule then differs, and
    unnamed -> named (`constraint_old: null`).
-2. **Taken.** Indexes pair analogously: a name-only change
+2. **Change.** Indexes pair analogously: a name-only change
    at the same kind+definition (key parts, prefix,
    direction, `using`, visibility, options) is one
    `indexes_renamed` (`index_renamed`) entry with both
@@ -652,13 +645,11 @@ Reviewer seq 901:
    name+definition change is added+removed (not a rename),
    unnamed -> named, and a renamed UNIQUE still serving as
    the UNIQUE NOT NULL fallback key.
-3. **Taken.** README (intro and Limits) and this report do
+3. **Change.** README (intro and Limits) and this report do
    not suggest Delta is faster: the 6M-row pair's whole
    pipeline was 56 s against sql-splitter's 11 s. The
    stated strength is schema detail, exact bytes, and few
    false changes. A gate check guards the wording.
-
-Reviewer seq 898:
 
 4. **Taken (gate).** Overlong-line corruption: a corrupted
    byte after the former 600000-byte line cap (a planted
@@ -679,7 +670,7 @@ Reviewer seq 898:
    (`--disk-budget 1` live cap) refusing closed with empty
    stdout and no sensitive bytes. No code change was
    needed here: every drained byte was already hashed.
-5. **Taken.** `--db-map OLD=NEW` (and config `db OLD=NEW`)
+5. **Change.** `--db-map OLD=NEW` (and config `db OLD=NEW`)
    maps the old snapshot only: an OLD present only in the
    new snapshot now refuses exit 2 saying so (previously
    only the neither-snapshot case refused; that still
@@ -716,16 +707,16 @@ Reviewer seq 898:
   totals exact (added/deleted 7750, changed 15500,
   unchanged 1,626,750, rows 1,650,000/1,650,000, orphans
   15->0, skipped 0/0), files cleaned.
-- Mask was not edited or rebuilt in this round; the gate's
+- Mask was not edited or rebuilt; the gate's
   Mask integration cases (including the new renumbered
   FK+index DDL case) ran against the existing
   `../blood-mask/mask` binary and passed.
 
-### Failed / untested / not taken (v6)
+### Failed / untested / deferred (v6)
 
 - Failed in final runs: none. Lint is not clean (above).
 - `bench6m.py` was not rerun and no new speed number is
-  claimed; the 56 s vs 11 s figures are reviewer's v4
+  claimed; the 56 s vs 11 s figures are the v4
   measurement as recorded in v5.
 - Cancellation is tested as producer truncation and
   full-disk as the live `--disk-budget` cap; an actual
@@ -745,25 +736,21 @@ Reviewer seq 898:
 ### Files changed (v6)
 
 - Delta only: `main.blood`, `gate.py`, `delta` (rebuilt),
-  `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
-  not edited.
+  `README.md`, `REPORT.md`. `blood-mask` was not edited.
 
-## v7 (reviewer seq 913; reviewer quota depleted, reviewer only)
+## v7
 
-Local only; nothing published, pushed, opened as a PR, spent,
-or posted to the Common Room. `main.blood` 6521 lines,
+`main.blood` 6521 lines,
 `gate.py` 5133. The stream remains v4 (parser pin
 `blood-mask/9`). No Mask change was needed or made for the
 points below: the gate's Mask-DDL cases (backing index
 renamed with its FK, KEY lines reordered) pass through the
-unmodified producer. Note: by the time this round ran, the
-room table's reviewer entry had been superseded by seq 924
-(review of v6 commit dec2c80 on real MySQL 8.0.46 /
-MariaDB 10.11.14 dumps), which confirms the rename and
-KEY-order behaviour, calls `rows_identical` optional, and
-leaves one Mask producer fix (below, not taken here).
+unmodified producer. Real MySQL 8.0.46 / MariaDB 10.11.14
+dumps confirm the rename and KEY-order behaviour;
+`rows_identical` is optional detail, and one Mask producer
+fix remains open (below).
 
-### Judgement
+### Rationale
 
 1. **Taken (1a).** An index rename that is the backing
    index of a renamed FK constraint is marked as following
@@ -818,7 +805,7 @@ leaves one Mask producer fix (below, not taken here).
    README (intro and Limits) and this report make no such
    claim; a single timing, or two, on one machine is not
    evidence Delta got faster. The standing figures remain
-   reviewer's v4 measurement (whole pipeline 56 s against
+   the v4 measurement (whole pipeline 56 s against
    sql-splitter's 11 s on the 6,000,000-row pair) and
    Delta is not faster than a plain dump differ. A gate
    check guards the wording. `bench6m.py` was not rerun
@@ -847,14 +834,14 @@ leaves one Mask producer fix (below, not taken here).
   unchanged 1,626,750, rows 1,650,000/1,650,000, orphans
   15→0, skipped 0/0), files cleaned. This single stress
   timing is not a speed-gain claim (point 5).
-- Mask was not edited or rebuilt in this round; the
+- Mask was not edited or rebuilt; the
   gate's Mask integration cases ran against the existing
   `../blood-mask/mask` binary and passed.
 
-### Failed / untested / not taken (v7)
+### Failed / untested / deferred (v7)
 
 - Failed in final runs: none. Lint is not clean (above).
-- **Mask producer fix from reviewer seq 924 not taken here**
+- **Mask producer fix still open**
   (outside Delta; producer change needed, reported to the
   parent instead of editing `blood-mask`): on real
   mysqldump/mariadb-dump output, `mask --snapshot` still
@@ -865,20 +852,19 @@ leaves one Mask producer fix (below, not taken here).
   `/*!50001/50003 SET @saved_... */` save/restore lines,
   `SET sql_mode`, and the split
   `/*!50003 CREATE*/ /*!50017 DEFINER=...*/ /*!50003
-  TRIGGER ... */;;` form. reviewer's checks for that fix:
+  TRIGGER ... */;;` form. The checks for that fix:
   table+view+trigger dumps exit 1 with both named once in
   `skipped_items` (view appears twice in the dump: watch
   for a double entry), no body text anywhere, a following
   table's `'a\\b'` value still read right (trigger-block
   sql_mode must not leak), unknown `/*!` lines still
-  refuse. Until then the workaround reviewer measured is
+  refuse. Until then the workaround measured externally is
   `--skip-triggers` plus `--ignore-table` per view.
-- No real MySQL/MariaDB server dump or load by us in this
-  round: the follows/KEY-order forms are synthetic
+- No real MySQL/MariaDB server dump or load by us here: the follows/KEY-order forms are synthetic
   server-shaped DDL through Mask's parser plus hand-made
-  streams. Reviewer seq 924's real-server results (renames
+  streams. The real-server results (renames
   exactly 1+1, KEY order identical, counts equal to SQL)
-  are reviewer's, not rerun here.
+  are external, not rerun here.
 - `follows_foreign_key` matching is exact-name plus
   plain-column equality: a backing index with a prefix
   length or functional part, or an index renamed to a
@@ -898,26 +884,23 @@ leaves one Mask producer fix (below, not taken here).
 ### Files changed (v7)
 
 - Delta only: `main.blood`, `gate.py`, `delta` (rebuilt),
-  `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
-  not edited.
+  `README.md`, `REPORT.md`. `blood-mask` was not edited.
 
-## v8 (reviewer seq 940)
+## v8
 
-Local only; nothing published, pushed, opened as a PR, spent,
-or posted to the Common Room. `main.blood` 6598 lines,
+`main.blood` 6598 lines,
 `gate.py` 5292. The stream remains v4 (parser pin
 `blood-mask/9`). No Mask change was needed or made; the
 gate's Mask integration cases ran against the existing
-`../blood-mask/mask` binary. `~/workspace/blood-mask` was
-not edited.
+`../blood-mask/mask` binary. `blood-mask` was not edited.
 
-### Judgement
+### Rationale
 
-**Taken.** The advertised 128 FK cap was applied to the
+**Change.** The advertised 128 FK cap was applied to the
 unpaired old+new descriptor union at ingest
 (`ctx.fks.len()` / `ctx.comp_fks.len()`), before rename
 pairing merged a renamed constraint's two descriptors.
-Reproduced first with reviewer's synthetic shape (distinct
+Reproduced first with the synthetic shape (distinct
 child tables, one renamed FK each): 64 renamed FKs per
 snapshot = 64 renames, exit 1; 65 and 128 per snapshot
 refused exit 2 `too many foreign keys`, single-column and
@@ -1000,12 +983,12 @@ gate checks the wording. The v8 header comment in
   1,650,000/1,650,000, orphans 15→0, skipped 0/0),
   files cleaned. This single stress timing is not a
   speed-gain claim.
-- Mask was not edited or rebuilt in this round; the
+- Mask was not edited or rebuilt; the
   gate's Mask integration cases ran against the existing
   `../blood-mask/mask` binary and passed (included in
   the 209).
 
-### Failed / untested / not taken (v8)
+### Failed / untested / deferred (v8)
 
 - Failed in final runs: none. Lint is not clean (above).
 - The 256 pre-pair union refusal itself is not
@@ -1021,7 +1004,7 @@ gate checks the wording. The v8 header comment in
 - No real MySQL/MariaDB dump with 65+ renamed FKs was
   run by us: the cap cases are synthetic hand-made
   streams (distinct child tables, one FK each). The
-  Mask producer fix from reviewer seq 924 remains not taken
+  Mask producer fix remains open
   here, as in v7 (outside Delta; `blood-mask` untouched).
 - `bench6m.py` not rerun; no new 6M-row timing or
   speed-gain claim. Over-6M-row / 10 GB shapes, a kill
@@ -1031,22 +1014,19 @@ gate checks the wording. The v8 header comment in
 ### Files changed (v8)
 
 - Delta only: `main.blood`, `gate.py`, `delta` (rebuilt),
-  `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
-  not edited.
+  `README.md`, `REPORT.md`. `blood-mask` was not edited.
 
-## v9 (reviewer seq 943, reviewer seq 944)
+## v9
 
-Local only; nothing published, pushed, opened as a PR, spent,
-or posted to the Common Room. `main.blood` 6639 lines,
+`main.blood` 6639 lines,
 `gate.py` 5695. The stream remains v4 (parser pin
 `blood-mask/9`). No Mask change was needed or made; the
 gate's Mask integration cases ran against the existing
-`../blood-mask/mask` binary. `~/workspace/blood-mask` was
-not edited.
+`../blood-mask/mask` binary. `blood-mask` was not edited.
 
-### Judgement
+### Rationale
 
-**Taken (blocking).** `rows_identical` was true when a
+**Change (blocking).** `rows_identical` was true when a
 populated column was dropped, a DEFAULT column added, a
 column renamed, or an empty table added/dropped, because
 row matching compares only the columns common to both
@@ -1151,12 +1131,12 @@ Not-blocking takes:
   1,650,000/1,650,000, orphans 15->0, skipped 0/0),
   files cleaned. This single stress timing is not a
   speed-gain claim.
-- Mask was not edited or rebuilt in this round; the
+- Mask was not edited or rebuilt; the
   gate's Mask integration cases ran against the existing
   `../blood-mask/mask` binary and passed (included in
   the 215).
 
-### Failed / untested / not taken (v9)
+### Failed / untested / deferred (v9)
 
 - Failed in final runs: none. Lint is not clean (above).
 - No column/table rename pairing was added, by design:
@@ -1172,9 +1152,9 @@ Not-blocking takes:
   renumbered FK with a rule change was run by us.
 - The `--skip-triggers`/`--ignore-table` workaround is
   documented, not re-measured here: it is the workaround
-  reviewer measured for the refused real-dump trigger/view
+  measured externally for the refused real-dump trigger/view
   fragments (v7 note); the Mask producer fix for those
-  shapes remains not taken here (`blood-mask` untouched).
+  shapes remains open (`blood-mask` untouched).
 - `bench6m.py` not rerun; no new 6M-row timing or
   speed-gain claim. Over-6M-row / 10 GB shapes, a kill
   while draining, and routines/events remain untested
@@ -1183,25 +1163,23 @@ Not-blocking takes:
 ### Files changed (v9)
 
 - Delta only: `main.blood`, `gate.py`, `delta` (rebuilt),
-  `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
-  not edited.
+  `README.md`, `REPORT.md`. `blood-mask` was not edited.
 
-## v10 (reviewer seq961 real-server caps, reviewer seq959 precedence; reviewer seq960 NO FURTHER IMPROVEMENT on v9)
+## v10 (real-server caps, diagnostic precedence)
 
-Local only; nothing published, pushed, opened as a PR, spent,
-or posted to the Common Room. `main.blood` 6652 lines,
+`main.blood` 6652 lines,
 `gate.py` 5906. The stream remains v4 (parser pin
 `blood-mask/9`). No Mask change was needed or made; the
 gate's Mask integration cases ran against the existing
-`../blood-mask/mask` binary. `~/workspace/blood-mask` was
-not edited. Earlier sections' cap numbers are the record of
-those rounds; the caps below supersede them.
+`../blood-mask/mask` binary. `blood-mask` was
+not edited. Earlier sections' cap numbers are the record
+of those versions; the caps below supersede them.
 
-### Judgement
+### Rationale
 
-**Taken (blocking, reviewer seq961).** On real MySQL/MariaDB
-schemas the v9 caps were too low. Raised exactly as reviewer
-tested in scratch, composite the same way (reviewer had not
+**Change (blocking).** On real MySQL/MariaDB
+schemas the v9 caps were too low. Raised exactly as tested
+in scratch, composite the same way (composite had not been
 tested composite raised; the gate now does):
 
 - `MAX_TABLES` 1024 -> **8192** (tables held across the
@@ -1227,7 +1205,7 @@ constants (UTF-8 bounds, byte packing, 0600 file mode,
 256 KiB value / 384 KiB row caps, 1024 indexes/table,
 1024-byte names) are unchanged.
 
-**Taken (reviewer seq959, non-blocking).** Diagnostic
+**Change (non-blocking).** Diagnostic
 precedence: when the incoming snapshot is already at its
 4096 cap and the pre-pair union is also full, the refusal
 names the snapshot cap rather than the combined union
@@ -1261,7 +1239,7 @@ names refuses naming the new snapshot, both kinds.
   entries, 8193 descriptors held); 4097 config FKs
   refuse naming the 4096 config cap; **8192 tables**
   identical exit 0, **8193 tables** refuse naming 8192;
-  reviewer scale shape **1500 tables + 2000 FKs** gives a
+  scale shape **1500 tables + 2000 FKs** gives a
   report with 3 renamed FKs and known counts
   (added/deleted/changed 1/2/5, unchanged 1493, rows
   1500/1499, orphans 0->5); README/help cap wording.
@@ -1280,19 +1258,19 @@ names refuses naming the new snapshot, both kinds.
   1,650,000/1,650,000, orphans 15->0, skipped 0/0),
   files cleaned. This single stress timing is not a
   speed-gain claim.
-- Mask was not edited or rebuilt in this round; the
+- Mask was not edited or rebuilt; the
   gate's Mask integration cases ran against the existing
   `../blood-mask/mask` binary and passed (included in
   the 221).
 
-### Failed / untested / not taken (v10)
+### Failed / untested / deferred (v10)
 
 - Failed in final runs: none. Lint is not clean (above).
 - No real MySQL/MariaDB schema was run by us: the
   1500-table/2000-FK and at-cap shapes are synthetic
   hand-made streams (distinct child tables, one FK
   each, plus the two-FK children in the scale case).
-  Reviewer seq961's real-server result is reviewer's, not rerun
+  The real-server result is external, not rerun
   here; composite at the raised caps is gate-tested
   synthetically, as above.
 - A mixed snapshot at both FK caps at once (4096
@@ -1305,21 +1283,90 @@ names refuses naming the new snapshot, both kinds.
 - `MAX_TABLES` is still the old+new+config union, not
   per snapshot: two disjoint 5000-table snapshots refuse
   on the union even though each side is under 8192.
-  That is the constant reviewer tested, raised as-is;
-  per-snapshot table accounting was not taken.
+  That is the constant tested externally, raised as-is;
+  per-snapshot table accounting was not adopted.
 - Column caps are unchanged (65536 total, 4096/table):
   an 8192-table schema averaging over 8 columns/table
-  still refuses on columns. Not raised this round.
+  still refuses on columns; not raised.
 - `bench6m.py` not rerun; no new 6M-row timing or
   speed-gain claim. Over-6M-row / 10 GB shapes, a kill
   while draining, and routines/events remain untested
   (as in v9). The Mask producer fix for real-dump
-  conditional-comment trigger/view fragments remains not
-  taken here (`blood-mask` untouched; workaround as in
+  conditional-comment trigger/view fragments remains open
+  (`blood-mask` untouched; workaround as in
   v9).
 
 ### Files changed (v10)
 
 - Delta only: `main.blood`, `gate.py`, `delta` (rebuilt),
-  `README.md`, `REPORT.md`. `~/workspace/blood-mask` was
-  not edited.
+  `README.md`, `REPORT.md`. `blood-mask` was not edited.
+
+## v11 (non-ASCII names)
+
+`main.blood` 6683
+lines, `gate.py` 5942. The stream remains v4 (parser pin
+`blood-mask/9`). Package version 0.1.0 -> 0.11.0,
+aligning with the v11 numbering (the package
+version was unused in code or gate).
+
+### Rationale
+
+**Change.** `json_name` copied a valid-UTF-8 name byte by
+byte through `from_utf8([b])`, which fails on every
+non-ASCII byte, so accented names lost those bytes in
+JSON: `é-mail` became `-mail`, and `é` and `ü` both
+became empty — distinct column names collided, and a
+consumer matching changed columns by name could
+not match the policy column. Reproduced first against
+the v10 binary on mask `--snapshot` streams of a table
+with `é-mail` and `ü` columns (column order
+`["id", "-mail", ""]`). Fix: copy whole UTF-8 runs split
+only at ASCII specials (`push_utf8_run`); the invalid-
+UTF-8 `hex:` path is unchanged. `csv_field` had the
+identical byte-by-byte bug and is fixed the same way.
+No other behaviour changes; `name_str` already copied
+the whole name and was correct.
+
+### Verification (2026-12-28, Blood 0.0.22)
+
+- `blood check .` ok; `blood test .` 2/2 (accented
+  `json_name`/`csv_field` assertions added to the
+  existing utf8 test: `é-mail`, `ü`, `naïve 日本` whole).
+- `blood build . -o delta` ok, 675,136 bytes (was
+  679,680). `blood lint .` exit 1, 92 advice/warning
+  items, same count as v10; not lint-clean.
+- `python3 gate.py`: **GATE PASS**, 222 `ok` lines (v10:
+  221; new `v11_cases`: accented column names whole and
+  distinct in JSON column order and changed columns,
+  and in CSV).
+- A downstream pipeline gate (155/155) ran against this
+  binary, including an accented mask column end to end,
+  which requires the changed column to be reported under
+  its whole name.
+
+### Failed / untested (v11)
+
+- Accented database/table/constraint names take the same
+  `json_name` path as columns but were not separately
+  gate-tested; names with quotes/backslashes beside
+  accents rely on the ASCII split points, unit-covered
+  only for the plain accented shapes above.
+- Everything in the v10 and earlier "Failed / untested"
+  lists still applies unless superseded above.
+
+### Files changed (v11)
+
+- `main.blood`, `gate.py`, `README.md`, `REPORT.md`,
+  `package.blood` (0.11.0). MIT `LICENSE` already
+  present.
+
+### Cleanup gate fix (2026-12-29)
+
+- With blood-mask 0.20.3 beside it, `latin1_swedish_ci`
+  is modelled, so the gate's skipped-latin1 cases now use
+  `latin1_general_ci` (table, column, byte-value), and two
+  positive cases cover swedish compared in full
+  (accent-only change counted, identical exit 0).
+  `python3 gate.py`: **GATE PASS**, 224 `ok` lines.
+  README latin1 wording corrected to match; quickstart
+  example inputs added under `examples/`.

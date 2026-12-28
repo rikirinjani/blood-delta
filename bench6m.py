@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""6M-row benchmark (reviewer seq 831 point 5, Delta side).
+"""6M-row benchmark (Delta side).
 
 Generates two 6,000,000-row single-table dumps with known
 changes (delete id%200==0: 30,000; change id%100==1: 60,000;

@@ -1,7 +1,7 @@
 # blood-delta
 
 Bounded-memory semantic comparison of two database snapshots, in
-Blood 0.0.22. Local only; not published. This is Delta v10; the
+Blood 0.0.22. Experimental; not production-safe. This is Delta v11 (package 0.11.0); the
 stream format remains v4, with the v5 `!skip` line and
 `unsupported_charset` extras token described below.
 
@@ -17,7 +17,8 @@ machine is not evidence Delta got faster.
 
 **Design decision:** the inputs are two blood-mask `--snapshot`
 streams (v4; legacy v3 accepted as incomplete, parser pinned to
-blood-mask/9), not raw dumps and not the older `--values` TSV or
+blood-mask/9; tested against blood-mask package 0.20.3,
+commit 12731f0b94589c7d52b407c84aeb605cd2133392), not raw dumps and not the older `--values` TSV or
 v2 streams. That reuses Mask's verified dump parser; Delta does
 only the semantic compare. Each stream is self-describing and
 receipt-sealed, so an empty table, a dropped table, a schema
@@ -25,12 +26,20 @@ change, and a truncated stream are four different things.
 
 ## Use
 
-```
+Delta compares snapshot streams produced by its sibling
+project blood-mask, so clone and build both, side by side:
+
+```sh
+git clone https://github.com/rikirinjani/blood-delta.git
+git clone https://github.com/rikirinjani/blood-mask.git
 export PATH=$HOME/.blood/toolchains/v0.0.22:$PATH
+(cd blood-mask && blood build -o mask)
+cd blood-delta
 blood check && blood test && blood build -o delta
-../blood-mask/mask --snapshot old.sql > old.snap   # stderr is stats
-../blood-mask/mask --snapshot new.sql > new.snap
-./delta old.snap new.snap                    # stable JSON
+../blood-mask/mask --snapshot examples/old.sql > old.snap  # stderr is stats
+../blood-mask/mask --snapshot examples/new.sql > new.snap
+./delta old.snap new.snap   # stable JSON; exit 1, added=1 changed=1 unchanged=1
+./delta old.snap old.snap   # identical and complete; exit 0
 ./delta --csv old.snap new.snap              # stable CSV
 ./delta --strict old.snap new.snap           # refuse unmodeled/skipped/legacy
 ./delta --db-map old=new old.snap new.snap   # rename old snapshot's db
@@ -136,7 +145,8 @@ A table that cannot be matched — rows on both sides with no
 usable key (`no_key`), duplicate key, NULL/DEFAULT key,
 missing key column, partial row, duplicate column, oversized
 row/value, a malformed value, or an `unsupported_charset`
-(utf8mb3/latin1 table or column charset/collation) — is
+(utf8mb3, or a latin1 collation Mask does not model such as
+`latin1_general_ci`, as table or column charset/collation) — is
 **skipped**: good tables are still counted, the skipped table's
 counts are zeroed and its `rows_old`/`rows_new` are the receipt
 counts, `skipped_tables` lists db/table/reason/rows plus
@@ -162,8 +172,18 @@ trigger definition/body literal is emitted. Partitioning
 (plain or MySQL `/*!50100 PARTITION BY ... */`) is
 unmodeled presence on the table. These allowances are
 snapshot-only: Mask mask/values modes still refuse
-views/triggers and utf8mb3/latin1, and other charsets still
-refuse in snapshot mode too. Some real
+views/triggers, utf8mb3 and unmodelled latin1 collations, and
+other charsets still refuse in snapshot mode too.
+
+Latin1, precisely: a `latin1_swedish_ci` table (the latin1
+default) is modelled and compared in full — accent-only and
+case-only changes count as changed. A table or column with an
+unmodelled latin1 collation (for example `latin1_general_ci`)
+is skipped and named, exit 1. That is about the table charset;
+the dump **file** itself must be UTF-8. A file written in
+latin1 (`SET NAMES latin1`) is refused by Mask — dump again
+with `--default-character-set=utf8mb4`; latin1 tables inside a
+utf8mb4 dump are fine. Some real
 mysqldump/mariadb-dump trigger/view shapes — the
 conditional-comment fragments servers write around a view
 or trigger — are still refused by Mask's snapshot
@@ -550,7 +570,8 @@ content. Odd-table data problems skip instead (above).
 - Composite FKs are descriptor-diff only, no orphan check.
 - Mask still refuses some producer shapes (e.g. `CREATE TABLE
   LIKE` / `AS SELECT`, routines/events, charsets other than
-  the modelled set plus snapshot-skipped utf8mb3/latin1, and
+  the modelled set plus snapshot-skipped utf8mb3 and
+  unmodelled latin1 collations, and
   dropping a table with rows in snapshot mode, and some
   real-dump conditional-comment trigger/view fragments);
   those dumps produce no stream rather than a partial one
@@ -559,7 +580,8 @@ content. Odd-table data problems skip instead (above).
   view, above). Absent ENGINE
   reads as innodb; an FK constraint name is compared as
   spelled. View/trigger definitions, partitioning contents,
-  and utf8mb3/latin1 table contents are not compared.
+  and utf8mb3 / unmodelled-latin1-collation table contents
+  are not compared (`latin1_swedish_ci` contents are).
 - Caps: 8192 tables (held across the old+new+config
   union; 8193 refuse exit 2 naming the cap), 65536
   columns total (4096/table),
@@ -591,13 +613,13 @@ content. Odd-table data problems skip instead (above).
   and the good table is compared. A truncated drained
   line, a malformed overlong prefix, or an extra field still
   refuses, as do over-long control/schema lines.
-- Speed/compact stream: **deferred, not taken in v10**
-  (correctness first; no cheap win was taken).
+- Speed/compact stream: **deferred in v11**
+  (correctness first; no cheap win was adopted).
   No speed-gain claim is made from single runs: one timing,
   or two, on one machine does not show Delta got faster,
   and none is claimed here. Delta is not
   faster than a plain dump differ and does not claim to be:
-  reviewer's v4 measurement on the same 6,000,000-row
+  the v4 measurement on the same 6,000,000-row
   pair/machine/hour was a compare-step regression from 25 s
   (v3) to 30 s and 34 s (v4), whole pipeline 56 s against
   sql-splitter's 11 s on that pair, 25 MiB, 5.5 GB disk,
@@ -614,6 +636,11 @@ content. Odd-table data problems skip instead (above).
   columns is read as one row.
 - Schema names that are not valid UTF-8 are reported as
   `hex:<hex>` in JSON/CSV, never lossily replaced.
+  Accented/non-ASCII UTF-8 names are reported whole in
+  JSON and CSV (`é-mail`, `ü` stay distinct); before v11
+  the JSON/CSV name writers copied byte by byte and
+  dropped every non-ASCII byte (`é-mail` became
+  `-mail`).
 
 See `REPORT.md` for gate/stress/benchmark numbers and what was
 not tested.

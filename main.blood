@@ -605,7 +605,7 @@ fn is_text_base(base: str) -> bool {
 }
 
 // Canonicalise a type descriptor on ingest so spellings the
-// server treats alike do not diff (reviewer v4 false-schema
+// server treats alike do not diff (v4 false-schema
 // list): collation on a non-text column is inherited noise
 // (an int under a table COLLATE), and DEFAULT NULL on a
 // text/blob/json/enum/set column is the implicit default.
@@ -4501,34 +4501,51 @@ fn joined_names(names: Vec<Vec<u8>>) -> Vec<u8> {
     out
 }
 
+// Append d[start..end] to s as UTF-8. Callers split only
+// at ASCII bytes of a valid_utf8 name, so the run is a
+// whole-character slice; copying byte by byte dropped
+// every non-ASCII byte (é-mail became "-mail").
+fn push_utf8_run(mut s: str, d: [u8], start: u64,
+                 end: u64) {
+    let v: Vec<u8> = []
+    for k in start..end { v.push(d[k]) }
+    s.push((try std.text.from_utf8(v)).ok() ?? "")
+}
+
 fn json_name(mut s: str, d: [u8]) {
     s.push("\"")
     if !valid_utf8(d) {
         s.push("hex:")
         let h = hex_of(d)
-        for i in 0..h.len() {
-            let one: Vec<u8> = [h[i]]
-            s.push((try std.text.from_utf8(one)).ok() ?? "")
-        }
+        push_utf8_run(mut s, h, 0, h.len())
         s.push("\"")
         return
     }
     let hexd = "0123456789abcdef"
-    for i in 0..d.len() {
+    let i: u64 = 0
+    while i < d.len() {
         let b = d[i]
         if b == 34 {
             s.push("\\\"")
+            i += 1
         } else if b == 92 {
             s.push("\\\\")
+            i += 1
         } else if b < 32 {
             s.push("\\u00")
             let hi: Vec<u8> = [hexd.byte((b / 16).to_u64())]
             let lo: Vec<u8> = [hexd.byte((b % 16).to_u64())]
             s.push((try std.text.from_utf8(hi)).ok() ?? "")
             s.push((try std.text.from_utf8(lo)).ok() ?? "")
+            i += 1
         } else {
-            let one: Vec<u8> = [b]
-            s.push((try std.text.from_utf8(one)).ok() ?? "")
+            let start = i
+            while i < d.len() {
+                let c = d[i]
+                if c == 34 || c == 92 || c < 32 { break }
+                i += 1
+            }
+            push_utf8_run(mut s, d, start, i)
         }
     }
     s.push("\"")
@@ -5088,7 +5105,7 @@ fn compute_totals(ctx: Ctx) -> Totals {
     // identical_modeled: rows + modelled schema equal AND
     // every table actually compared. A skipped table/item
     // makes it false: its rows were not matched, so modelled
-    // identity is not proven (reviewer v4: identical_modeled was
+    // identity is not proven (v4: identical_modeled was
     // true over a skipped table whose receipt counts already
     // proved a difference). identical additionally requires
     // completeness, so a CHECK-only pair is never an
@@ -5851,10 +5868,7 @@ fn csv_field(mut s: str, d: [u8]) {
     if !valid_utf8(d) {
         s.push("hex:")
         let h = hex_of(d)
-        for i in 0..h.len() {
-            let one: Vec<u8> = [h[i]]
-            s.push((try std.text.from_utf8(one)).ok() ?? "")
-        }
+        push_utf8_run(mut s, h, 0, h.len())
         return
     }
     let need_quote = false
@@ -5864,11 +5878,17 @@ fn csv_field(mut s: str, d: [u8]) {
         }
     }
     if need_quote { s.push("\"") }
-    for i in 0..d.len() {
-        if d[i] == 34 { s.push("\"\"") }
-        else {
-            let one: Vec<u8> = [d[i]]
-            s.push((try std.text.from_utf8(one)).ok() ?? "")
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == 34 {
+            s.push("\"\"")
+            i += 1
+        } else {
+            // whole run to the next quote, as json_name:
+            // byte-by-byte dropped non-ASCII name bytes
+            let start = i
+            while i < d.len() && d[i] != 34 { i += 1 }
+            push_utf8_run(mut s, d, start, i)
         }
     }
     if need_quote { s.push("\"") }
@@ -6179,7 +6199,7 @@ fn build_csv(ctx: Ctx, tot: Totals) -> str {
                     name_str(idx_renamed_list[j].follows), 1)
         }
     }
-    // composite FK schema detail (reviewer v4: CSV must carry
+    // composite FK schema detail (v4: CSV must carry
     // the same composite FK change JSON does, not only a
     // summary): child/parent column lists joined with '+',
     // metric is the constraint name when named
@@ -6649,4 +6669,15 @@ test "bytes and utf8" {
     assert !valid_utf8([192u8, 128u8])
     assert !valid_utf8([237u8, 160u8, 128u8])
     assert name_str([255u8]) == "hex:ff"
+    // accented names survive JSON and CSV whole, and
+    // distinct accents stay distinct (é-mail, ü)
+    let js = ""
+    json_name(mut js, std.bytes.of_str("é-mail"))
+    assert js == "\"é-mail\""
+    let js2 = ""
+    json_name(mut js2, std.bytes.of_str("ü"))
+    assert js2 == "\"ü\""
+    let cs = ""
+    csv_field(mut cs, std.bytes.of_str("naïve 日本"))
+    assert cs == "naïve 日本"
 }

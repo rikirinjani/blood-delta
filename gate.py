@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate for blood-delta v10.
+"""Gate for blood-delta v11.
 
 Default: synthetic snapshot-stream pair with known changes
 (composite key, NULL/empty/'NULL'/default/binary/bool/number
@@ -13,7 +13,8 @@ auto_increment), parser pin, receipt-scope and modeled-only
 statements, truncation/receipt refusals, disk budget,
 backtick config names, a blood-mask --snapshot integration
 pair, and an independent Python oracle that recomputes the
-whole report from the streams.
+whole report from the streams. v11 adds accented
+column names whole in JSON and CSV (é-mail, ü distinct).
 
   python3 gate.py            # fast gate
   python3 gate.py --stress   # ~1 GiB pair, isolated-child peak RSS
@@ -1571,6 +1572,7 @@ def gate():
         v6_cases(tmp)
         v7_cases(tmp)
         v10_cases(tmp)
+        v11_cases(tmp)
         v9_cases(tmp)
         mask_integration(tmp)
         mask_v4_cases(tmp)
@@ -1973,7 +1975,7 @@ def v2_cases(tmp):
 
 def v3_cases(tmp):
     # Equal rows, different constraints: never identical.
-    # (reviewer seq 848: DEFAULT/UNIQUE/index/enum/set/
+    # (DEFAULT/UNIQUE/index/enum/set/
     # auto_increment must be in the schema descriptors.)
     rows = {b"t": [{b"id": N("1"), b"v": S("x")},
                    {b"id": N("2"), b"v": S("y")}]}
@@ -2298,7 +2300,7 @@ def backtick_names(tmp):
 
 
 def v4_cases(tmp):
-    # Reviewer 863 + reviewer 868: per-table unmodeled presence,
+    # per-table unmodeled presence,
     # complete/full_schema_unknown, strict, unique fallback,
     # skip-odd-table, column order, BIT, engine/FK meta,
     # db renaming, descriptor normalisation, short-row disk.
@@ -2785,7 +2787,7 @@ def v4_cases(tmp):
 
 
 def v5_cases(tmp):
-    # Reviewer seq882 + reviewer seq892: identical_modeled over
+    # identical_modeled over
     # skipped tables, over-long value drain, db-map typo,
     # ignored counter/collation naming, composite FK CSV
     # parity, duplicate named FK constraints, !skip items,
@@ -2811,7 +2813,7 @@ def v5_cases(tmp):
         return False
 
     # 1) identical_modeled false over a skipped table whose
-    # receipt counts already prove a difference (reviewer check:
+    # receipt counts already prove a difference (check:
     # g equal, log no key 2 vs 5 rows), JSON and CSV
     g_spec = ([(b"id", "int notnull")], [b"id"], [])
     log_spec = ([(b"m", "varchar(20)")], [], [])
@@ -3169,7 +3171,7 @@ def v5_cases(tmp):
 
 
 def v6_cases(tmp):
-    # Reviewer seq901 + reviewer seq898: FK/index rename pairing,
+    # FK/index rename pairing,
     # README speed honesty, overlong-line corruption gate,
     # db-map old-only + collisions / cyclic swaps / FK refs.
     def csv_rows(text):
@@ -3854,7 +3856,7 @@ def v6_cases(tmp):
 
 
 def v7_cases(tmp):
-    # Reviewer seq913 (via parent summary; seq924 confirms the
+    # (Real-server dumps confirm the
     # rename/KEY-order behaviour and leaves rows_identical
     # optional): (1a) index rename following an FK rename,
     # (1b) KEY-line order only = identical, (2)
@@ -4197,20 +4199,54 @@ def v7_cases(tmp):
           "other name; no speed-gain claim from single runs")
 
 
+def v11_cases(tmp):
+    # accented names whole in JSON and CSV: json_name and
+    # csv_field copied byte by byte and dropped every
+    # non-ASCII byte (é-mail -> "-mail", ü -> "")
+    cols = [(b"id", "bigint notnull"),
+            ("é-mail".encode(), "varchar(120)"),
+            ("ü".encode(), "varchar(120)")]
+    schema = {b"t": (cols, [b"id"], [])}
+    def snap(val):
+        return emit({b"t": [{b"id": N("1"),
+                             "é-mail".encode(): S(val),
+                             "ü".encode(): S(val)}]},
+                    schema)
+    oldp = os.path.join(tmp, "v11-old.snap")
+    newp = os.path.join(tmp, "v11-new.snap")
+    write_lines(oldp, snap("a@example.test"))
+    write_lines(newp, snap("b@example.test"))
+    p = run_delta([oldp, newp], tmp)
+    got = json.loads(p.stdout) if p.stdout else {}
+    tbl = got.get("tables", [{}])[0]
+    check(p.returncode == 1
+          and tbl.get("column_order_old")
+              == ["id", "é-mail", "ü"]
+          and tbl.get("changed_columns")
+              == [{"column": "é-mail", "rows": 1},
+                  {"column": "ü", "rows": 1}],
+          f"v11 accented names in JSON: {tbl}")
+    pc = run_delta(["--csv", oldp, newp], tmp)
+    check(pc.returncode == 1 and "é-mail" in pc.stdout
+          and "ü" in pc.stdout,
+          "v11 accented names in CSV")
+    print("ok v11 accented names")
+
+
 def v10_cases(tmp):
-    # v8 semantics (reviewer seq940) at v10 caps (reviewer real
-    # MySQL/MariaDB: caps too low): MAX_TABLES 1024->8192,
+    # v8 semantics at v10 caps (real MySQL/MariaDB:
+    # caps too low): MAX_TABLES 1024->8192,
     # MAX_FKS 128->4096 per snapshot per kind (config FK cap
     # is MAX_FKS too, so 4096), MAX_FK_UNION 256->8192,
     # MAX_FK_DESCRIPTORS 384->12288 (= 8192 union + 4096
     # config). The cap is per snapshot (single-column and
     # composite separately), not across the unpaired old+new
     # union; the pre-pair union is bounded separately.
-    # Reviewer seq959 diagnostic precedence, taken: when the
+    # Diagnostic precedence: when the
     # incoming snapshot is already at its cap and the union
     # is also full, the refusal names the snapshot cap, not
     # the combined union. Distinct child tables, one FK
-    # each (reviewer's synthetic shape), generated
+    # each (the synthetic shape), generated
     # programmatically.
     def meta(name):
         return f"{name.encode().hex()}|no_action|no_action|simple"
@@ -4363,7 +4399,7 @@ def v10_cases(tmp):
               f"rc={p.returncode} {p.stderr.strip()}")
         print(f"ok v10 {kind} FK cap: 4097 old-only refuses "
               f"(per-snapshot, not union)")
-        # Diagnostic precedence (reviewer seq959): 4096 old +
+        # Diagnostic precedence: 4096 old +
         # 4097 new distinct names reaches both bounds on
         # the last new FK (new side at 4096, union at
         # 8192); the refusal must name the new-snapshot
@@ -4478,7 +4514,7 @@ def v10_cases(tmp):
     print("ok v10 table cap: 8193 tables refuse exit 2 "
           "(8192 cap named)")
 
-    # Reviewer scale shape: 1500 tables + 2000 FKs gives a
+    # Scale shape: 1500 tables + 2000 FKs gives a
     # report, with a few renamed FKs and known row counts.
     # Parent p + 1499 children; first 501 children carry a
     # second FK (501*2 + 998 = 2000). New side: 3 FKs
@@ -4567,7 +4603,7 @@ def v10_cases(tmp):
 
 
 def v9_cases(tmp):
-    # Reviewer seq943 + reviewer seq944: rows_identical was true
+    # rows_identical was true
     # when a populated column was dropped, a DEFAULT
     # column added, a column renamed, or an empty table
     # added/dropped, because row matching compares only
@@ -5455,8 +5491,9 @@ def mask_v4_cases(tmp):
 
 
 def mask_v5_cases(tmp):
-    # Reviewer seq882 producer side + reviewer seq892: snapshot skip
-    # for view/trigger/utf8mb3/latin1/partitions (good table
+    # Snapshot skip
+    # for view/trigger/utf8mb3/latin1_general_ci/partitions
+    # (good table
     # counted, exit 1, item named), ignored counter/
     # collation, duplicate named FK DDL, composite FK CSV.
     mask = os.path.join(HERE, "..", "blood-mask", "mask")
@@ -5531,14 +5568,15 @@ def mask_v5_cases(tmp):
          "`m` varchar(20)) DEFAULT CHARSET=utf8mb3;\n"
          "INSERT INTO `t3` VALUES (1,'x');\n",
          ("table", "t3", "unsupported_charset")),
-        ("latin1 table",
+        ("latin1_general_ci table",
          "CREATE TABLE `tl` (`id` int PRIMARY KEY, "
-         "`m` varchar(20)) DEFAULT CHARSET=latin1;\n"
+         "`m` varchar(20)) DEFAULT CHARSET=latin1 "
+         "COLLATE=latin1_general_ci;\n"
          "INSERT INTO `tl` VALUES (1,'x');\n",
          ("table", "tl", "unsupported_charset")),
-        ("latin1 column collation",
+        ("latin1_general_ci column collation",
          "CREATE TABLE `tl` (`id` int PRIMARY KEY, "
-         "`m` varchar(20) COLLATE latin1_swedish_ci);\n"
+         "`m` varchar(20) COLLATE latin1_general_ci);\n"
          "INSERT INTO `tl` VALUES (1,'x');\n",
          ("table", "tl", "unsupported_charset")),
         ("partition plain",
@@ -5578,11 +5616,33 @@ def mask_v5_cases(tmp):
             check(reason in tbl["unmodeled_new"],
                   f"{label}: partitioning presence named")
 
+    # latin1_swedish_ci is modelled: compared in full, an
+    # accent-only change counts as changed, complete report
+    swed = lambda rows: (good + "CREATE TABLE `tl` "
+        "(`id` int PRIMARY KEY, `m` varchar(20)) "
+        "DEFAULT CHARSET=latin1;\n"
+        f"INSERT INTO `tl` VALUES {rows};\n")
+    swed_old = swed("(1,'cafe'),(2,'b')")
+    swed_new = swed("(1,'caf\u00e9'),(2,'b'),(3,'c')")
+    got, _p = compare(swed_old, swed_new,
+                      "latin1_swedish_ci compared")
+    check(got["complete"] is True
+          and got["totals"]["added"] == 1
+          and got["totals"]["changed"] == 1
+          and got["totals"]["unchanged"] == 3,
+          "latin1_swedish_ci accent change counted, complete")
+    got, _p = compare(swed_old, swed_old,
+                      "latin1_swedish_ci identical", want_exit=0)
+    check(got["complete"] is True
+          and got["identical"] is True,
+          "latin1_swedish_ci identical exit 0")
+
     # latin1 byte value in a skipped table: bytes recorded,
     # table skipped, no crash on non-UTF8 literal
     latin1_bytes = (good + "CREATE TABLE `tl` "
                     "(`id` int PRIMARY KEY, `m` varchar(20)) "
-                    "DEFAULT CHARSET=latin1;\n"
+                    "DEFAULT CHARSET=latin1 "
+                    "COLLATE=latin1_general_ci;\n"
                     "INSERT INTO `tl` VALUES (1,'caf\xe9');\n"
                     ).encode("latin-1")
     got, _p = compare(good, latin1_bytes, "latin1 byte value")
@@ -5590,7 +5650,7 @@ def mask_v5_cases(tmp):
           and got["totals"]["unchanged"] == 2,
           "latin1 byte value skipped+named")
 
-    # mask/values modes still refuse view + latin1
+    # mask/values modes still refuse view + latin1_general_ci
     for label, sql in (("view", good + odd[0][1]),
                        ("latin1", good + odd[5][1])):
         sqlp = os.path.join(tmp, "mv5.sql")
@@ -5601,7 +5661,8 @@ def mask_v5_cases(tmp):
                            cwd=tmp)
         check(p.returncode == 2 and p.stdout == "",
               f"values mode still refuses {label}")
-    print("ok mask v5: values mode still refuses view/latin1")
+    print("ok mask v5: values mode still refuses "
+          "view/latin1_general_ci")
 
     # AUTO_INCREMENT counter + table default collation on an
     # int-only table: identical, named ignored
